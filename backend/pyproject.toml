@@ -19,6 +19,9 @@ rabblefish = "rabblefish.cli:main"
 # For `rabblefish reprocess --diarizer pyannote` (offline diarization without a speaker
 # cap). Pulls in PyTorch. Validated with pyannote-audio 4.0.7.
 pyannote = ["pyannote.audio>=4.0"]
+# For `rabblefish reprocess --diarizer sherpa-onnx` (PyTorch-free offline diarization
+# without a speaker cap, using ONNX Runtime on CPU/Vulkan/CUDA).
+sherpa = ["sherpa-onnx>=1.10", "numpy>=1.26"]
 
 [build-system]
 requires = ["hatchling"]

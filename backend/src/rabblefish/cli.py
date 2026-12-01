@@ -9,6 +9,8 @@ import argparse
 import ipaddress
 import json
 import logging
+import math
+import os
 import sys
 import time
 from datetime import datetime
@@ -133,6 +135,7 @@ def cmd_export(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
     from rabblefish.reprocess import (
+        ASR_MODEL_FILENAMES,
         ReprocessError,
         reprocess_session,
         resolve_binary,
@@ -147,6 +150,28 @@ def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+    if args.num_speakers is not None:
+        if args.diarizer not in ("sherpa-onnx", "pyannote"):
+            print(
+                "rabblefish: reprocess: --num-speakers needs --diarizer sherpa-onnx"
+                " or --diarizer pyannote",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if given:
+            print(
+                "rabblefish: reprocess: --num-speakers cannot be combined with"
+                " --min-speakers or --max-speakers",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if args.num_speakers <= 0:
+            print(
+                f"rabblefish: reprocess: --num-speakers must be at least 1"
+                f" (got {args.num_speakers})",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
     for flag, value in hints.items():
         if value is not None and value <= 0:
             print(
@@ -165,6 +190,55 @@ def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+    sherpa_flags = {
+        "--sherpa-seg-model": args.sherpa_seg_model,
+        "--sherpa-emb-model": args.sherpa_emb_model,
+        "--sherpa-provider": args.sherpa_provider,
+        "--sherpa-threshold": args.sherpa_threshold,
+    }
+    sherpa_given = [flag for flag, value in sherpa_flags.items() if value is not None]
+    if sherpa_given and args.diarizer != "sherpa-onnx":
+        print(
+            f"rabblefish: reprocess: {' and '.join(sherpa_given)} needs --diarizer sherpa-onnx",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.sherpa_threshold is not None and (
+        not math.isfinite(args.sherpa_threshold) or args.sherpa_threshold <= 0
+    ):
+        print(
+            f"rabblefish: reprocess: --sherpa-threshold must be a positive number"
+            f" (got {args.sherpa_threshold})",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.endpoint:
+        if args.nemo_speech:
+            print(
+                "rabblefish: reprocess: --nemo-speech cannot be combined with --endpoint",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if args.diar_model:
+            print(
+                "rabblefish: reprocess: --diar-model cannot be combined with --endpoint",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+    else:
+        if args.prompt:
+            print(
+                "rabblefish: reprocess: --prompt requires --endpoint",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if args.api_key:
+            print(
+                "rabblefish: reprocess: --api-key requires --endpoint",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
     store = SessionStore(settings.data_dir)
     saved = store.load(args.session_id)
     if saved is None:
@@ -173,21 +247,31 @@ def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
             file=sys.stderr,
         )
         return EXIT_NOT_FOUND
-    binary = args.nemo_speech or None
     try:
-        resolved_binary = resolve_binary(binary, settings.data_dir)
-        asr_model = resolve_model(
-            args.asr_model,
-            settings.data_dir,
-            "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
-            "nvidia/nemotron-3.5-asr-streaming-0.6b",
-        )
-        diar_model = resolve_model(
-            args.diar_model,
-            settings.data_dir,
-            "Nemotron-3-Diarization.q8_0.gguf",
-            "nvidia/Nemotron-3-Diarization",
-        )
+        if args.endpoint:
+            resolved_binary: str | None = None
+            asr_model: str | None = args.asr_model
+            diar_model: str | None = None
+            api_key = (
+                args.api_key
+                if args.api_key is not None
+                else (os.environ.get("RABBLEFISH_REPROCESS_API_KEY") or None)
+            )
+        else:
+            resolved_binary = resolve_binary(args.nemo_speech or None, settings.data_dir)
+            asr_model = resolve_model(
+                args.asr_model,
+                settings.data_dir,
+                ASR_MODEL_FILENAMES,
+                "nvidia/nemotron-3.5-asr-streaming-0.6b",
+            )
+            diar_model = resolve_model(
+                args.diar_model,
+                settings.data_dir,
+                "Nemotron-3-Diarization.q8_0.gguf",
+                "nvidia/Nemotron-3-Diarization",
+            )
+            api_key = None
         summary = reprocess_session(
             saved.dir,
             binary=resolved_binary,
@@ -199,6 +283,16 @@ def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
             languages=settings.detect_languages,
             min_speakers=args.min_speakers,
             max_speakers=args.max_speakers,
+            num_speakers=args.num_speakers,
+            endpoint=args.endpoint,
+            prompt=args.prompt,
+            api_key=api_key,
+            force_diarize=args.force_diarize,
+            sherpa_seg_model=Path(args.sherpa_seg_model) if args.sherpa_seg_model else None,
+            sherpa_emb_model=Path(args.sherpa_emb_model) if args.sherpa_emb_model else None,
+            sherpa_provider=args.sherpa_provider or "cpu",
+            sherpa_threshold=0.5 if args.sherpa_threshold is None else args.sherpa_threshold,
+            data_dir=settings.data_dir,
         )
     except ReprocessError as e:
         print(f"rabblefish: reprocess: {e}", file=sys.stderr)
@@ -274,16 +368,39 @@ def parser() -> argparse.ArgumentParser:
     )
     reprocess.add_argument(
         "--diarizer",
-        choices=["sortformer", "pyannote"],
+        choices=["sortformer", "pyannote", "sherpa-onnx"],
         default="sortformer",
-        help="sortformer: the endpoint diarizer, at most 8 speakers per file;"
-        " pyannote: the offline pyannote pipeline, no speaker cap (extra: pyannote)."
+        help="sortformer: the endpoint diarizer (local Sortformer, <=8 speakers/file; with"
+        " --endpoint, asks the remote server to diarize);"
+        " sherpa-onnx: PyTorch-free ONNX Runtime diarizer, no speaker cap (extra: sherpa);"
+        " pyannote: offline pyannote pipeline, no speaker cap (extra: pyannote)."
         " default: sortformer",
+    )
+    reprocess.add_argument(
+        "--endpoint",
+        metavar="URL",
+        help="remote OpenAI-compatible HTTP endpoint (POST /v1/audio/transcriptions),"
+        " e.g. NeMo-Speech.cpp, SGLang-Omni (MOSS-Transcribe-Diarize), or vLLM (Voxtral 3)",
+    )
+    reprocess.add_argument(
+        "--prompt",
+        metavar="TEXT",
+        help="--endpoint only: vocabulary or context prompt sent with the transcription request",
+    )
+    reprocess.add_argument(
+        "--api-key",
+        metavar="KEY",
+        help="--endpoint only: Bearer token (default: RABBLEFISH_REPROCESS_API_KEY env var)",
+    )
+    reprocess.add_argument(
+        "--force-diarize",
+        action="store_true",
+        help="diarize all saved audio files, even Sources recorded in single-speaker mode",
     )
     reprocess.add_argument(
         "--asr-model",
         metavar="MODEL",
-        help="GGUF path or Hugging Face ID (default: the endpoint installation's ASR model)",
+        help="GGUF path or Hugging Face ID (or remote model name with --endpoint)",
     )
     reprocess.add_argument(
         "--diar-model",
@@ -305,6 +422,12 @@ def parser() -> argparse.ArgumentParser:
         "--overwrite", action="store_true", help="replace an existing reprocessed.jsonl"
     )
     reprocess.add_argument(
+        "--num-speakers",
+        type=int,
+        metavar="N",
+        help="sherpa-onnx or pyannote: exact speaker count (overrides automatic clustering)",
+    )
+    reprocess.add_argument(
         "--min-speakers",
         type=int,
         metavar="N",
@@ -315,6 +438,27 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         metavar="N",
         help="pyannote only: the largest speaker count to try",
+    )
+    reprocess.add_argument(
+        "--sherpa-provider",
+        choices=["cpu", "cuda", "vulkan"],
+        help="sherpa-onnx only: ONNX Runtime execution provider (default: cpu)",
+    )
+    reprocess.add_argument(
+        "--sherpa-seg-model",
+        metavar="PATH",
+        help="sherpa-onnx only: path to segmentation ONNX model",
+    )
+    reprocess.add_argument(
+        "--sherpa-emb-model",
+        metavar="PATH",
+        help="sherpa-onnx only: path to speaker embedding ONNX model",
+    )
+    reprocess.add_argument(
+        "--sherpa-threshold",
+        type=float,
+        metavar="FLOAT",
+        help="sherpa-onnx only: clustering threshold when --num-speakers is unset (default: 0.5)",
     )
     reprocess.set_defaults(func=cmd_reprocess)
 

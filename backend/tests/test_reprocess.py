@@ -803,3 +803,438 @@ def test_reprocess_session_never_writes_over_an_empty_input_pcm(tmp_path, monkey
             output=empty_pcm,
             overwrite=True,
         )
+
+
+def test_resolve_model_prefers_converted_v030_asr_gguf(tmp_path):
+    models_dir = tmp_path / "endpoint" / "models"
+    models_dir.mkdir(parents=True)
+    old = models_dir / "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+    old.write_bytes(b"GGUF")
+    assert reprocess.resolve_model(None, tmp_path, reprocess.ASR_MODEL_FILENAMES, "hf/asr") == str(
+        old
+    )
+    converted = models_dir / "nemotron-3.5-asr-streaming-0.6b.v0.3.0.q8_0.gguf"
+    converted.write_bytes(b"GGUF")
+    assert reprocess.resolve_model(None, tmp_path, reprocess.ASR_MODEL_FILENAMES, "hf/asr") == str(
+        converted
+    )
+
+
+def test_sherpa_install_hint_and_missing_models(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", None)
+    with pytest.raises(ReprocessError) as e:
+        reprocess.load_sherpa_diarizer(tmp_path / "seg.onnx", tmp_path / "emb.onnx")
+    assert "uv tool install './backend[sherpa]'" in str(e.value)
+
+    with pytest.raises(ReprocessError, match="--sherpa-seg-model"):
+        reprocess.resolve_sherpa_models(None, None, tmp_path)
+
+    seg = tmp_path / "seg.onnx"
+    seg.write_bytes(b"onnx")
+    with pytest.raises(ReprocessError, match="--sherpa-emb-model"):
+        reprocess.resolve_sherpa_models(seg, None, tmp_path)
+
+
+def test_run_sherpa_reads_wav_and_checks_sample_rate(tmp_path):
+    class FakeSeg:
+        def __init__(self, start, end, speaker):
+            self.start, self.end, self.speaker = start, end, speaker
+
+    class FakeDiarizer:
+        sample_rate = 16000
+
+        def __init__(self):
+            self.seen_len = 0
+
+        def process(self, samples):
+            self.seen_len = len(samples)
+            return [FakeSeg(0.0, 0.25, 0), FakeSeg(0.25, 0.5, 2)]
+
+    pcm = tmp_path / "a.pcm"
+    make_pcm(pcm, seconds=0.5, rate=16000)
+    wav = tmp_path / "a.wav"
+    pcm_to_wav(pcm, wav, 16000)
+    diar = FakeDiarizer()
+    turns = reprocess._run_sherpa(diar, wav)
+    assert diar.seen_len == 8000
+    assert turns == [(0.0, 0.25, "SPEAKER_00"), (0.25, 0.5, "SPEAKER_02")]
+
+    wav8k = tmp_path / "a8k.wav"
+    pcm_to_wav(pcm, wav8k, 8000)
+    with pytest.raises(ReprocessError, match="sample rate mismatch"):
+        reprocess._run_sherpa(diar, wav8k)
+
+
+def test_reprocess_session_sherpa_loads_once_and_labels_words(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path, files=("a", "b", "c"))
+    seg_model = tmp_path / "seg.onnx"
+    emb_model = tmp_path / "emb.onnx"
+    seg_model.write_bytes(b"seg")
+    emb_model.write_bytes(b"emb")
+
+    load_calls: list[dict] = []
+
+    class FakeSeg:
+        def __init__(self, start, end, speaker):
+            self.start, self.end, self.speaker = start, end, speaker
+
+    class FakeDiarizer:
+        sample_rate = 16000
+
+        def process(self, _samples):
+            return [FakeSeg(0.0, 0.4, 0), FakeSeg(0.4, 1.0, 1)]
+
+    def fake_load(seg, emb, *, provider="cpu", num_clusters=-1, threshold=0.5):
+        load_calls.append(
+            {
+                "seg": seg,
+                "emb": emb,
+                "provider": provider,
+                "num_clusters": num_clusters,
+                "threshold": threshold,
+            }
+        )
+        return FakeDiarizer()
+
+    words = [
+        {"word": "bonjour", "start": 0.1, "end": 0.35},
+        {"word": "hello", "start": 0.5, "end": 0.8},
+    ]
+    monkeypatch.setattr(reprocess, "load_sherpa_diarizer", fake_load)
+    monkeypatch.setattr(reprocess, "transcribe_file", fake_transcribe_result(words))
+
+    summary = reprocess_session(
+        directory,
+        binary="b",
+        asr_model="m",
+        diar_model="d",
+        diarizer="sherpa-onnx",
+        num_speakers=4,
+        sherpa_seg_model=seg_model,
+        sherpa_emb_model=emb_model,
+        sherpa_provider="vulkan",
+        sherpa_threshold=0.65,
+        languages=LANGS,
+    )
+    assert len(load_calls) == 1
+    assert load_calls[0] == {
+        "seg": seg_model,
+        "emb": emb_model,
+        "provider": "vulkan",
+        "num_clusters": 4,
+        "threshold": 0.65,
+    }
+    assert summary["files"] == 3 and summary["speakers"] == 6 and summary["segments"] == 6
+    out = list(read_events(directory / "reprocessed.jsonl"))
+    assert out[0]["diarizer"] == "sherpa-onnx"
+
+
+def _make_fake_transcribe_server(response_factory):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            requests_seen.append(
+                {
+                    "path": self.path,
+                    "content_type": self.headers.get("Content-Type", ""),
+                    "authorization": self.headers.get("Authorization"),
+                    "body": raw,
+                }
+            )
+            status, payload = response_factory(self.path, raw)
+            body = json.dumps(payload).encode() if isinstance(payload, (dict, list)) else payload
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}", requests_seen
+
+
+def test_reprocess_session_endpoint_word_level_prompt_and_auth(tmp_path):
+    sid, directory = make_session(tmp_path, files=("a",))
+
+    def respond(_path, _raw):
+        return (
+            200,
+            {
+                "words": [
+                    {"word": "bonjour", "start": 0.1, "end": 0.3, "speaker": 0},
+                    {"word": "à", "start": 0.3, "end": 0.4, "speaker": 0},
+                    {"word": "tous", "start": 0.4, "end": 0.6, "speaker": 0},
+                ]
+            },
+        )
+
+    srv, url, seen = _make_fake_transcribe_server(respond)
+    try:
+        summary = reprocess_session(
+            directory,
+            endpoint=url,
+            asr_model="Nemotron-3.5-Transcribe-30B-A4B",
+            prompt="PipeWire, Sortformer",
+            api_key="tok-123",
+            languages=LANGS,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert summary["segments"] == 1 and summary["speakers"] == 1
+    assert len(seen) == 1
+    assert seen[0]["path"] == "/v1/audio/transcriptions"
+    assert seen[0]["authorization"] == "Bearer tok-123"
+    body = seen[0]["body"]
+    assert b'name="response_format"\r\n\r\nverbose_json' in body
+    assert b'name="timestamp_granularities[]"\r\n\r\nword' in body
+    assert b'name="diarization"\r\n\r\ntrue' in body
+    assert b'name="model"\r\n\r\nNemotron-3.5-Transcribe-30B-A4B' in body
+    assert b'name="prompt"\r\n\r\nPipeWire, Sortformer' in body
+    assert b"RIFF" in body  # WAV payload uploaded
+
+    events = list(read_events(directory / "reprocessed.jsonl"))
+    assert events[0]["endpoint"] == url
+    assert events[0]["asr_model"] == "Nemotron-3.5-Transcribe-30B-A4B"
+
+
+def test_reprocess_session_endpoint_segment_only_and_hybrid_sherpa(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path, files=("a", "b"))
+
+    def respond_moss(_path, _raw):
+        return (
+            200,
+            {
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 1.0,
+                        "text": "Bonjour à tous dans cette réunion",
+                        "speaker": "S1",
+                    },
+                    {
+                        "start": 1.1,
+                        "end": 2.0,
+                        "text": "Hello everyone welcome to the meeting",
+                        "speaker": "S2",
+                    },
+                ]
+            },
+        )
+
+    srv, url, seen = _make_fake_transcribe_server(respond_moss)
+    try:
+        summary = reprocess_session(
+            directory,
+            endpoint=url,
+            asr_model="OpenMOSS-Team/MOSS-Transcribe-Diarize",
+            languages=LANGS,
+        )
+        assert summary["segments"] == 4 and summary["speakers"] == 4
+        t = Transcript()
+        for e in read_events(directory / "reprocessed.jsonl"):
+            t.apply(e)
+        assert [s["text"] for s in t.segments[:2]] == [
+            "Bonjour à tous dans cette réunion",
+            "Hello everyone welcome to the meeting",
+        ]
+        assert [s["lang"] for s in t.segments[:2]] == ["fr", "en"]
+        assert all(s["words"] == [] for s in t.segments)
+
+        # Hybrid mode: remote ASR (diarization=false) + local sherpa-onnx diarizer.
+        seen.clear()
+        out2 = directory / "hybrid.jsonl"
+        monkeypatch.setattr(
+            reprocess,
+            "sherpa_turns",
+            lambda wav, seg, emb, **kw: [(0.0, 2.5, "SPEAKER_00")],
+        )
+        summary2 = reprocess_session(
+            directory,
+            endpoint=url,
+            diarizer="sherpa-onnx",
+            output=out2,
+            languages=LANGS,
+        )
+        assert summary2["speakers"] == 2  # one merged speaker per file from sherpa turns
+        assert all(b'name="diarization"\r\n\r\nfalse' in req["body"] for req in seen)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_result_to_events_nested_words_and_plain_text():
+    lang = LanguageIdentifier(list(LANGS))
+    nested = {
+        "segments": [
+            {
+                "start": 0.0,
+                "end": 0.9,
+                "text": "bonjour à tous",
+                "speaker": "S1",
+                "words": [
+                    {"word": "bonjour", "start": 0.0, "end": 0.3},
+                    {"word": "à", "start": 0.3, "end": 0.5},
+                    {"word": "tous", "start": 0.5, "end": 0.9},
+                ],
+            }
+        ]
+    }
+    spks, segs = reprocess.result_to_events(nested, "m", 2.0, lang)
+    assert len(spks) == 1 and len(segs) == 1
+    assert segs[0]["start"] == 2.0 and len(segs[0]["words"]) == 3
+
+    plain = {"text": "Hello my dear friends", "duration": 1.5}
+    spks2, segs2 = reprocess.result_to_events(plain, "m", 1.0, lang)
+    assert len(spks2) == 1 and segs2[0]["start"] == 1.0 and segs2[0]["end"] == 2.5
+    assert segs2[0]["text"] == "Hello my dear friends" and segs2[0]["lang"] == "en"
+
+
+def test_reprocess_session_endpoint_errors_and_force_diarize(tmp_path):
+    sid, directory = make_session(tmp_path, files=("mic-001",))
+    # Write session event with single-speaker mic source.
+    events = [
+        {
+            "type": "session",
+            "state": "started",
+            "started_at": 1000.0,
+            "target_lang": "en",
+            "sources": [{"key": "microphone:mic-001", "description": "Desk Mic", "mode": "single"}],
+        },
+        {
+            "type": "audio_file",
+            "source_key": "microphone:mic-001",
+            "path": "audio/mic-001.pcm",
+            "start": 0.0,
+            "sample_rate": 16000,
+            "format": "s16le",
+        },
+    ]
+    (directory / LOG_NAME).write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+
+    with pytest.raises(ReprocessError, match="http:// or https://"):
+        reprocess_session(directory, endpoint="ws://127.0.0.1:8080", languages=LANGS)
+
+    srv_err, url_err, _ = _make_fake_transcribe_server(lambda _p, _b: (500, {"error": "boom"}))
+    try:
+        with pytest.raises(ReprocessError, match="HTTP 500"):
+            reprocess_session(directory, endpoint=url_err, languages=LANGS)
+    finally:
+        srv_err.shutdown()
+        srv_err.server_close()
+
+    srv_ok, url_ok, seen = _make_fake_transcribe_server(
+        lambda _p, _b: (
+            200,
+            {
+                "words": [
+                    {"word": "one", "start": 0.1, "end": 0.2, "speaker": 0},
+                    {"word": "two", "start": 0.3, "end": 0.4, "speaker": 1},
+                ]
+            },
+        )
+    )
+    try:
+        summary = reprocess_session(directory, endpoint=url_ok, force_diarize=True, languages=LANGS)
+        assert summary["speakers"] == 2
+        assert b'name="diarization"\r\n\r\ntrue' in seen[0]["body"]
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["--nemo-speech", "/bin/true", "--num-speakers", "3"], "--num-speakers"),
+        (
+            [
+                "--diarizer",
+                "pyannote",
+                "--nemo-speech",
+                "/bin/true",
+                "--num-speakers",
+                "2",
+                "--min-speakers",
+                "1",
+            ],
+            "cannot be combined",
+        ),
+        (["--nemo-speech", "/bin/true", "--sherpa-provider", "cpu"], "--diarizer sherpa-onnx"),
+        (["--nemo-speech", "/bin/true", "--sherpa-threshold", "0.4"], "--diarizer sherpa-onnx"),
+        (
+            ["--diarizer", "sherpa-onnx", "--nemo-speech", "/bin/true", "--sherpa-threshold", "0"],
+            "positive number",
+        ),
+        (["--nemo-speech", "/bin/true", "--prompt", "terms"], "--prompt requires --endpoint"),
+        (["--nemo-speech", "/bin/true", "--api-key", "k"], "--api-key requires --endpoint"),
+        (
+            ["--endpoint", "http://127.0.0.1:8080", "--nemo-speech", "/bin/true"],
+            "--nemo-speech cannot be combined",
+        ),
+        (
+            ["--endpoint", "http://127.0.0.1:8080", "--diar-model", "d.gguf"],
+            "--diar-model cannot be combined",
+        ),
+    ],
+)
+def test_cli_reprocess_flag_validation(capsys, tmp_path, monkeypatch, argv, expected):
+    sid, _ = make_session(tmp_path / "data")
+    monkeypatch.setattr(
+        reprocess, "reprocess_session", lambda *a, **kw: (_ for _ in ()).throw(AssertionError())
+    )
+    code = cli.main(["reprocess", sid, *argv])
+    _, err = capsys.readouterr()
+    assert code == cli.EXIT_USAGE and expected in err
+
+
+def test_cli_reprocess_endpoint_forwards_env_api_key(capsys, tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path / "data")
+    seen: dict = {}
+
+    def fake_run(session_dir, **kwargs):
+        seen.update(kwargs)
+        return {
+            "output": session_dir / "reprocessed.jsonl",
+            "files": 1,
+            "seconds": 0.5,
+            "segments": 1,
+            "speakers": 1,
+        }
+
+    monkeypatch.setenv("RABBLEFISH_REPROCESS_API_KEY", "env-secret")
+    monkeypatch.setattr(reprocess, "reprocess_session", fake_run)
+    code = cli.main(
+        [
+            "reprocess",
+            sid,
+            "--endpoint",
+            "http://gpu.lan:8000",
+            "--asr-model",
+            "OpenMOSS-Team/MOSS-Transcribe-Diarize",
+            "--prompt",
+            "PipeWire",
+            "--force-diarize",
+        ]
+    )
+    _, err = capsys.readouterr()
+    assert code == 0 and "Wrote" in err
+    assert seen["binary"] is None
+    assert seen["endpoint"] == "http://gpu.lan:8000"
+    assert seen["asr_model"] == "OpenMOSS-Team/MOSS-Transcribe-Diarize"
+    assert seen["prompt"] == "PipeWire"
+    assert seen["api_key"] == "env-secret"
+    assert seen["force_diarize"] is True
