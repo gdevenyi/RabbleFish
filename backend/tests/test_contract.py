@@ -221,3 +221,121 @@ step_env
     )
     assert res2.returncode == 0, res2.stderr
     assert "warning:" in res2.stderr and "--convert-asr was not passed" in res2.stderr
+
+
+def test_benchmark_endpoints_script_asr_batch_and_translate(tmp_path):
+    import sys
+    import wave
+
+    bench = ROOT / "scripts" / "benchmark-endpoints.py"
+    wav = tmp_path / "sample.wav"
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)  # 1.0 s
+
+    mode = "openai"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _json(self, payload: dict):
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                if mode == "nemo":
+                    self._json({"data": [{"id": "riva", "capability": "translation"}]})
+                else:
+                    self._json({"data": [{"id": "hy-mt3-1.8b"}]})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/v1/audio/transcriptions":
+                self._json(
+                    {
+                        "words": [
+                            {"word": "hello", "start": 0.1, "end": 0.4, "speaker": 0},
+                            {"word": "world", "start": 0.5, "end": 0.8, "speaker": 1},
+                        ]
+                    }
+                )
+            elif self.path == "/v1/chat/completions":
+                body = json.loads(raw)
+                self._json(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "<think>ok</think>translated:"
+                                    + body["messages"][0]["content"].splitlines()[-1]
+                                }
+                            }
+                        ]
+                    }
+                )
+            elif self.path == "/v1/translations":
+                body = json.loads(raw)
+                self._json({"text": f"nemo:{body['input']}"})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        r_batch = subprocess.run(
+            [sys.executable, str(bench), "asr-batch", str(wav), "--url", url, "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert r_batch.returncode == 0, r_batch.stderr
+        bdata = json.loads(r_batch.stdout)
+        assert bdata["words"] == 2 and bdata["speakers"] == 2 and bdata["audio_s"] == 1.0
+
+        r_openai = subprocess.run(
+            [
+                sys.executable,
+                str(bench),
+                "translate",
+                "--url",
+                url,
+                "--context",
+                "1",
+                "--glossary",
+                "PipeWire",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_openai.returncode == 0, r_openai.stderr
+        tdata = json.loads(r_openai.stdout)
+        assert tdata["resolved_api"] == "openai"
+        assert tdata["completed"] == 8 and tdata["skipped"] == 0 and tdata["errors"] == 0
+
+        mode = "nemo"
+        r_nemo = subprocess.run(
+            [sys.executable, str(bench), "translate", "--url", url, "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert r_nemo.returncode == 0, r_nemo.stderr
+        ndata = json.loads(r_nemo.stdout)
+        assert ndata["resolved_api"] == "nemo"
+        assert ndata["completed"] == 6 and ndata["skipped"] == 2 and ndata["errors"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
