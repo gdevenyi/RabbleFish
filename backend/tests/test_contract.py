@@ -148,3 +148,76 @@ echo "SUB:${{tpl//"$default_prefix"/$unit_prefix}}"
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_setup_endpoint_convert_asr_writes_converted_model_and_cleans_up(tmp_path):
+    script_path = ROOT / "scripts" / "setup-endpoint.sh"
+    body = "\n".join(script_path.read_text(encoding="utf-8").splitlines()[:-5])
+    prefix = tmp_path / "ep"
+    harness = f"""
+{body}
+fetch_model() {{
+    local _repo=$1 file=$2
+    printf 'GGUF_DUMMY' >"$models/$file"
+    (cd "$models" && sha256sum "$file" >"$file.sha256")
+}}
+ensure_convert_env() {{
+    local work="$prefix/work/convert"
+    mkdir -p "$work/src" "$work/venv/bin" "$work/hf/hub"
+    cat >"$work/venv/bin/python" <<'PY'
+#!/usr/bin/env bash
+out=""
+while (($#)); do
+    if [[ $1 == --outfile ]]; then out=$2; shift 2; else shift; fi
+done
+printf 'GGUF_CONVERTED' >"$out"
+PY
+    chmod +x "$work/venv/bin/python"
+    touch "$work/src/convert_model.py"
+    export HF_HOME="$work/hf"
+    convert_env_ready=1
+}}
+step_models
+step_translation
+step_env
+"""
+    harness_path = tmp_path / "convert_harness.sh"
+    harness_path.write_text(harness, encoding="utf-8")
+    res = subprocess.run(
+        [
+            "bash",
+            str(harness_path),
+            "--backend",
+            "cpu",
+            "--prefix",
+            str(prefix),
+            "--convert-asr",
+            "--no-translation",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    converted = prefix / "models" / "nemotron-3.5-asr-streaming-0.6b.v0.3.0.q8_0.gguf"
+    assert converted.is_file() and converted.read_bytes() == b"GGUF_CONVERTED"
+    assert (prefix / "models" / f"{converted.name}.sha256").is_file()
+    assert not (prefix / "work").exists()
+    env_text = (prefix / "endpoint.env").read_text(encoding="utf-8")
+    assert f'RABBLEFISH_ENDPOINT_ASR_MODEL="{converted}"' in env_text
+
+    # Re-running without --convert-asr warns that the converted file exists.
+    res2 = subprocess.run(
+        [
+            "bash",
+            str(harness_path),
+            "--backend",
+            "cpu",
+            "--prefix",
+            str(prefix),
+            "--no-translation",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert "warning:" in res2.stderr and "--convert-asr was not passed" in res2.stderr

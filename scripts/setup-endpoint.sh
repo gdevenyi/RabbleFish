@@ -20,21 +20,24 @@ readonly script_dir
 
 readonly ASR_REPO="nvidia/nemotron-3.5-asr-streaming-0.6b"
 readonly ASR_FILE="nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+readonly ASR_CONVERTED_FILE="nemotron-3.5-asr-streaming-0.6b.v${NEMO_VERSION}.q8_0.gguf"
 readonly DIAR_REPO="nvidia/Nemotron-3-Diarization"
 readonly DIAR_FILE="Nemotron-3-Diarization.q8_0.gguf"
 readonly NMT_REPO="nvidia/Riva-Translate-4B-Instruct-v2"
 readonly NMT_FILE="riva-translate-4b-instruct-v2.q8_0.gguf"
 
-# Free space (GiB) that the translation model conversion needs under the
-# prefix: about 9 GB checkpoint, about 2 GB venv, 4.4 GB output.
+# Free space (GiB) needed under the prefix during model conversion.
+readonly ASR_CONVERT_FREE_GIB=6
 readonly CONVERT_FREE_GIB=17
 
 backend=""
 prefix="${XDG_DATA_HOME:-$HOME/.local/share}/rabblefish/endpoint"
 translation=1
+convert_asr=0
 host="127.0.0.1"
 port=8080
 threads=4
+convert_env_ready=0
 
 usage() {
 	cat <<EOF
@@ -51,7 +54,11 @@ Options:
                     Default: \${XDG_DATA_HOME:-~/.local/share}/rabblefish/endpoint
                     (now: ${prefix})
   --no-translation  Do not convert the Riva-Translate model (saves 4.4 GB and
-                    the conversion).
+                    the conversion). You can point translation_endpoint_url at a
+                    local llama-server instead (e.g. Hy-MT3 1.8B or TranslateGemma).
+  --convert-asr     Convert the Nemotron ASR model locally with NeMo-Speech.cpp
+                    ${NEMO_VERSION}'s convert_model.py (keeps pointwise convolution
+                    weights in F16 to avoid lost speech from the older HF GGUF).
   --host ADDR       Bind address for the printed serve command (default: ${host}).
                     The endpoint has no login: use a non-loopback address only
                     on a network that you trust.
@@ -99,6 +106,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--no-translation)
 		translation=0
+		shift
+		;;
+	--convert-asr)
+		convert_asr=1
 		shift
 		;;
 	--host)
@@ -379,36 +390,22 @@ fetch_model() {
 	}
 }
 
-step_models() {
-	info "2/4 ASR and diarization models"
-	fetch_model "$ASR_REPO" "$ASR_FILE"
-	fetch_model "$DIAR_REPO" "$DIAR_FILE"
-}
-
-# ---------------------------------------------------------------------------
-# Step 3: convert Riva-Translate to GGUF
-
-step_translation() {
-	info "3/4 translation model ($NMT_REPO)"
-	if ((!translation)); then
-		skip "--no-translation is set."
-		return
-	fi
-	if sidecar_ok "$models" "$NMT_FILE"; then
-		skip "$NMT_FILE is present and verified."
-		return
-	fi
-
-	local work="$prefix/work/riva-convert"
-	local src="$work/src" venv="$work/venv" part="$models/${NMT_FILE%.gguf}.part.gguf"
+ensure_convert_env() {
+	local min_free_gib=$1
+	local work="$prefix/work/convert"
+	local src="$work/src" venv="$work/venv"
 	mkdir -p "$work/tmp"
 
 	local free_kib free_gib
 	free_kib=$(df --output=avail -k "$work" 2>/dev/null | awk 'NR == 2 { print $1 }' || true)
 	[[ $free_kib =~ ^[0-9]+$ ]] || free_kib=$(df -Pk "$work" | awk 'NR == 2 { print $(NF-2) }')
 	free_gib=$((free_kib / 1024 / 1024))
-	((free_gib >= CONVERT_FREE_GIB)) ||
-		die "the conversion needs about $CONVERT_FREE_GIB GiB free under $prefix, but only $free_gib GiB is free. Free some space, or use --no-translation."
+	((free_gib >= min_free_gib)) ||
+		die "the conversion needs about $min_free_gib GiB free under $prefix, but only $free_gib GiB is free. Free some space, or skip the conversion."
+
+	if ((convert_env_ready)); then
+		return
+	fi
 
 	# Keep all temporary and cache files in the work directory, so that the
 	# cleanup removes them. Read an existing Hugging Face token before HF_HOME
@@ -444,21 +441,69 @@ step_translation() {
 			-r "$src/requirements.txt" --index-strategy unsafe-best-match
 		touch "$venv/.rabblefish-ready"
 	fi
+	convert_env_ready=1
+}
 
-	echo "    convert (downloads about 9 GB the first time)"
+convert_hf_model() {
+	local repo=$1 file=$2 min_free_gib=$3 note=$4
+	local work="$prefix/work/convert"
+	local src="$work/src" venv="$work/venv" part="$models/${file%.gguf}.part.gguf"
+	ensure_convert_env "$min_free_gib"
+	echo "    convert $repo ($note)"
 	rm -f "$part"
-	"$venv/bin/python" "$src/convert_model.py" "$NMT_REPO" \
+	"$venv/bin/python" "$src/convert_model.py" "$repo" \
 		--outfile "$part" --outtype q8_0 --cache-dir "$HF_HOME/hub" ||
 		die "the conversion failed. The work files stay in $work, so a new run continues the download. Remove that directory to start again."
 	[[ $(head -c 4 "$part") == GGUF ]] || die "$part is not a GGUF file."
 
-	mv -f "$part" "$models/$NMT_FILE"
-	(cd "$models" && sha256sum "$NMT_FILE" >"$NMT_FILE.sha256")
-	echo "    wrote $models/$NMT_FILE"
+	mv -f "$part" "$models/$file"
+	(cd "$models" && sha256sum "$file" >"$file.sha256")
+	echo "    wrote $models/$file"
+}
 
-	echo "    remove the work files ($work)"
-	rm -rf "$work"
-	rmdir "$prefix/work" 2>/dev/null || true
+cleanup_convert_env() {
+	local work="$prefix/work/convert"
+	if ((convert_env_ready)); then
+		echo "    remove the work files ($work)"
+		rm -rf "$work"
+		rmdir "$prefix/work" 2>/dev/null || true
+		convert_env_ready=0
+	fi
+}
+
+step_models() {
+	info "2/4 ASR and diarization models"
+	if ((convert_asr)); then
+		if sidecar_ok "$models" "$ASR_CONVERTED_FILE"; then
+			skip "$ASR_CONVERTED_FILE is present and verified."
+		else
+			convert_hf_model "$ASR_REPO" "$ASR_CONVERTED_FILE" "$ASR_CONVERT_FREE_GIB" \
+				"keeps pointwise conv weights in F16; downloads ~1.2 GB"
+		fi
+	else
+		fetch_model "$ASR_REPO" "$ASR_FILE"
+	fi
+	fetch_model "$DIAR_REPO" "$DIAR_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: convert Riva-Translate to GGUF
+
+step_translation() {
+	info "3/4 translation model ($NMT_REPO)"
+	if ((!translation)); then
+		skip "--no-translation is set."
+		cleanup_convert_env
+		return
+	fi
+	if sidecar_ok "$models" "$NMT_FILE"; then
+		skip "$NMT_FILE is present and verified."
+		cleanup_convert_env
+		return
+	fi
+	convert_hf_model "$NMT_REPO" "$NMT_FILE" "$CONVERT_FREE_GIB" \
+		"downloads about 9 GB the first time"
+	cleanup_convert_env
 }
 
 # ---------------------------------------------------------------------------
@@ -514,6 +559,12 @@ update_systemd_unit() {
 
 step_env() {
 	info "4/4 env file, systemd unit and serve command"
+	local asr_file="$ASR_FILE"
+	if ((convert_asr)); then
+		asr_file="$ASR_CONVERTED_FILE"
+	elif [[ -f $models/$ASR_CONVERTED_FILE ]]; then
+		warn "$ASR_CONVERTED_FILE exists, but --convert-asr was not passed: using $ASR_FILE."
+	fi
 	local nmt_model="" nmt_args=""
 	if ((translation)); then
 		nmt_model="$models/$NMT_FILE"
@@ -528,7 +579,7 @@ step_env() {
 # Written by scripts/setup-endpoint.sh. Run the script again to change it.
 # Read by scripts/systemd/rabblefish-endpoint.service (EnvironmentFile=) and by sh.
 NEMO_SPEECH_BIN="$bin_link"
-RABBLEFISH_ENDPOINT_ASR_MODEL="$models/$ASR_FILE"
+RABBLEFISH_ENDPOINT_ASR_MODEL="$models/$asr_file"
 RABBLEFISH_ENDPOINT_DIAR_MODEL="$models/$DIAR_FILE"
 RABBLEFISH_ENDPOINT_NMT_MODEL="$nmt_model"
 RABBLEFISH_ENDPOINT_NMT_ARGS="$nmt_args"
@@ -547,7 +598,7 @@ EOF
 	update_systemd_unit
 
 	local cmd=("$bin_link" serve
-		--asr-model "$models/$ASR_FILE"
+		--asr-model "$models/$asr_file"
 		--diar-model "$models/$DIAR_FILE")
 	((translation)) && cmd+=(--nmt.model.path "$models/$NMT_FILE")
 	cmd+=(--device "$backend" --host "$host" --port "$port" --no-ui
