@@ -164,3 +164,192 @@ def test_audio_recorder_starts_a_new_file_after_each_break(tmp_path):
     sizes = [(tmp_path / e["path"]).stat().st_size for e in events]
     assert sizes == [6400, 3200, 3200]
     assert (tmp_path / events[1]["path"]).read_bytes()[:2] == b"\x02\x00"
+
+
+def test_syncer_close_releases_fd_when_fsync_fails(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    import pytest
+
+    from rabblefish.store import Syncer
+
+    s = Syncer(tmp_path / "a.pcm", auto_sync=False)
+    fd = s._fd
+    s.write(b"\x01\x02")
+    monkeypatch.setattr(
+        os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full"))
+    )
+    with pytest.raises(OSError):
+        s.close()
+    assert s.closed
+    # FD must actually be closed (no leak).
+    with pytest.raises(OSError) as exc:
+        os.fstat(fd)
+    assert exc.value.errno == errno.EBADF
+
+
+def test_audio_recorder_survives_disk_full_during_write_and_cleanup(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    events = []
+    rec = AudioRecorder(tmp_path, "monitor:spk", 0, events.append, auto_sync=False)
+    rec.write(chunk(0.0))
+
+    def fail_write(_fd, _data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def fail_fsync(_fd):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "write", fail_write)
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    # Must not raise even though both os.write and cleanup os.fsync fail.
+    rec.write(chunk(0.1))
+    assert rec._failed is True
+    assert rec._file is None
+    # Further writes are no-ops.
+    rec.write(chunk(0.2))
+
+
+def test_unique_stems_disambiguates_colliding_source_keys(tmp_path):
+    from rabblefish.audio import unique_stems
+
+    stems = unique_stems(["mic:a:b", "mic:a/b", "monitor:spk"])
+    assert stems["monitor:spk"] == "monitor_spk"
+    assert stems["mic:a:b"] != stems["mic:a/b"]
+    assert stems["mic:a:b"].startswith("mic_a_b-")
+    assert stems["mic:a/b"].startswith("mic_a_b-")
+    # Deterministic across calls.
+    assert unique_stems(["mic:a/b", "mic:a:b"])["mic:a:b"] == stems["mic:a:b"]
+
+
+def test_last_time_ignores_empty_or_directory_audio_file_path(tmp_path):
+    store = SessionStore(tmp_path)
+    log = store.create(1000.0)
+    log.append(STARTED)
+    log.append({"type": "audio_file", "source_key": "mon", "path": "", "start": 0.0})
+    log.append({"type": "audio_file", "source_key": "mon", "path": ".", "start": 0.0})
+    log.append({"type": "audio_file", "source_key": "mon", "path": "../outside", "start": 0.0})
+    log.close()
+    saved = store.load(log.id)
+    assert saved is not None and saved.last_time() == 0.0
+
+
+def test_store_summary_cache_hits_and_invalidates_on_append_and_delete(tmp_path, monkeypatch):
+    from rabblefish import store as store_mod
+
+    store = SessionStore(tmp_path)
+    log = store.create(1000.0)
+    for e in (STARTED, SPEAKER, SEGMENT, {**STARTED, "state": "stopped", "ended_at": 1005.0}):
+        log.append(e)
+    log.close()
+
+    reads = 0
+    real_read = store_mod.read_events
+
+    def counting_read(path):
+        nonlocal reads
+        reads += 1
+        return real_read(path)
+
+    monkeypatch.setattr(store_mod, "read_events", counting_read)
+    first = store.summaries()
+    second = store.summaries()
+    assert first == second and reads == 1  # second call used the cache
+    # Appending a rename invalidates the cache.
+    store.append(log.id, {**SPEAKER, "display_name": "Alice"})
+    third = store.summaries()
+    assert reads == 2
+    assert third[0]["speakers"][0]["display_name"] == "Alice"
+    assert store.delete(log.id) is True
+    assert store.summaries() == []
+
+
+def test_syncer_sync_waits_and_fsyncs_writes_arriving_during_concurrent_sync(tmp_path, monkeypatch):
+    import os
+    import threading
+
+    from rabblefish.store import Syncer
+
+    s = Syncer(tmp_path / "events.jsonl", auto_sync=False)
+    fsync_calls = 0
+    in_first = threading.Event()
+    release_first = threading.Event()
+    real_fsync = os.fsync
+
+    def slow_fsync(fd):
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 1:
+            in_first.set()
+            assert release_first.wait(5)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", slow_fsync)
+    try:
+        s.write(b"first\n")
+        t1 = threading.Thread(target=s.sync)
+        t1.start()
+        assert in_first.wait(2)
+        s.write(b"critical-stop\n")
+
+        t2_done = threading.Event()
+
+        def second_sync():
+            s.sync()
+            t2_done.set()
+
+        t2 = threading.Thread(target=second_sync)
+        t2.start()
+        # Second sync must wait until the first completes rather than returning with dirty data.
+        assert not t2_done.wait(0.05)
+        release_first.set()
+        t1.join(2)
+        t2.join(2)
+        assert t2_done.is_set()
+        assert fsync_calls == 2
+        assert s._dirty is False
+    finally:
+        s.close()
+
+
+def test_store_delete_handles_concurrent_removal_without_crashing(tmp_path, monkeypatch):
+    import shutil
+
+    store = SessionStore(tmp_path)
+    log = store.create(1000.0)
+    log.append(STARTED)
+    log.close()
+
+    real_rmtree = shutil.rmtree
+
+    def racing_rmtree(path, *args, **kwargs):
+        real_rmtree(path, *args, **kwargs)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(shutil, "rmtree", racing_rmtree)
+    assert store.delete(log.id) is False
+
+
+def test_store_append_raises_keyerror_without_recreating_deleted_log(tmp_path, monkeypatch):
+    import pytest
+
+    store = SessionStore(tmp_path)
+    log = store.create(1000.0)
+    log.append(STARTED)
+    log.close()
+
+    real_path = store.path
+
+    def racing_path(session_id: str):
+        d = real_path(session_id)
+        if d is not None:
+            (d / LOG_NAME).unlink()
+        return d
+
+    monkeypatch.setattr(store, "path", racing_path)
+    with pytest.raises(KeyError):
+        store.append(log.id, SPEAKER)
+    assert not (log.dir / LOG_NAME).exists()

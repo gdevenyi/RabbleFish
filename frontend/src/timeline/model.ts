@@ -1,7 +1,8 @@
 // Derived data for the Timeline: Columns after Merges, Segments per Speaker, Language
 // switches, overlaps and the Live edge. Pure functions of the app state.
+import type { SourceMode } from '../contract'
+import { languageSwitchMap } from './language'
 import { findOverlaps, type Overlaps } from './overlap'
-import { languageSwitches } from './language'
 import { type AppState, mergeTargets, resolveSpeaker, type Segment, sortedSegments, type Speaker } from './state'
 
 export interface SourceGroup {
@@ -18,13 +19,21 @@ export interface TimelineModel {
   /** Speakers that have a Column (not merged away), grouped by Source. */
   groups: SourceGroup[]
   bySpeaker: Map<string, Segment[]>
+  /** Running maximum `end` per Speaker (for O(log N) visible-range lookup). */
+  prefixMaxEnd: Map<string, number[]>
   lastSpokeAt: Map<string, number>
   switches: Set<string>
+  /** Segment id to the previous language of that Speaker (for every Language switch). */
+  switchFrom: Map<string, string>
   overlaps: Overlaps
 }
 
 export function sourceDescription(state: AppState, key: string): string {
-  return state.sources.find((s) => s.key === key)?.description ?? key
+  return state.sessionSources.find((s) => s.key === key)?.description ?? state.sources.find((s) => s.key === key)?.description ?? key
+}
+
+export function sourceMode(state: AppState, key: string): SourceMode | undefined {
+  return state.sessionSources.find((s) => s.key === key)?.mode ?? state.sources.find((s) => s.key === key)?.mode
 }
 
 export function buildModel(state: AppState): TimelineModel {
@@ -33,19 +42,27 @@ export function buildModel(state: AppState): TimelineModel {
   const speakerOf = (s: Segment) => resolveSpeaker(targets, s.speakerId)
 
   const bySpeaker = new Map<string, Segment[]>()
+  const prefixMaxEnd = new Map<string, number[]>()
   const lastSpokeAt = new Map<string, number>()
   for (const s of segments) {
     const sp = speakerOf(s)
     let list = bySpeaker.get(sp)
-    if (!list) bySpeaker.set(sp, (list = []))
+    let maxEnds = prefixMaxEnd.get(sp)
+    if (!list) {
+      bySpeaker.set(sp, (list = []))
+      prefixMaxEnd.set(sp, (maxEnds = []))
+    }
     list.push(s)
-    lastSpokeAt.set(sp, Math.max(lastSpokeAt.get(sp) ?? 0, s.end))
+    const maxEnd = Math.max(lastSpokeAt.get(sp) ?? 0, s.end)
+    maxEnds!.push(maxEnd)
+    lastSpokeAt.set(sp, maxEnd)
   }
 
-  // Source order: the order of the Sources list, then any other Source in the data.
+  // Source order: the order of the Sources list / recorded Session sources, then any other Source in the data.
   const keys: string[] = []
   const add = (k: string) => keys.includes(k) || keys.push(k)
   for (const s of state.sources) if (s.selected) add(s.key)
+  for (const s of state.sessionSources) add(s.key)
   for (const k of Object.keys(state.sourceStatus)) add(k)
   for (const sp of Object.values(state.speakers)) add(sp.sourceKey)
   for (const k of Object.keys(state.partials)) add(k)
@@ -58,14 +75,17 @@ export function buildModel(state: AppState): TimelineModel {
     // A selected Source with no Speaker yet shows only when the Session has data for it.
     .filter((g) => g.speakers.length > 0 || state.partials[g.key] || state.sourceStatus[g.key])
 
+  const switchFrom = languageSwitchMap(segments, speakerOf)
   return {
     segments,
     targets,
     speakerOf,
     groups,
     bySpeaker,
+    prefixMaxEnd,
     lastSpokeAt,
-    switches: languageSwitches(segments, speakerOf),
+    switches: new Set(switchFrom.keys()),
+    switchFrom,
     overlaps: findOverlaps(segments, speakerOf),
   }
 }
@@ -101,9 +121,12 @@ export function formatTime(t: number): string {
   return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${String(m).padStart(2, '0')}:${ss}`
 }
 
-/** "45 s", "2 min 05 s". */
+/** "45 s", "2 min 05 s", and "1 h 02 min 05 s" after one hour. */
 export function formatDuration(sec: number): string {
-  const s = Math.round(sec)
-  const m = Math.floor(s / 60)
-  return m ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`
+  const s = Math.max(0, Math.round(sec))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const ss = String(s % 60).padStart(2, '0')
+  if (h) return `${h} h ${String(m).padStart(2, '0')} min ${ss} s`
+  return m ? `${m} min ${ss} s` : `${s} s`
 }

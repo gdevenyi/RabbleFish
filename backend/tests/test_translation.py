@@ -183,3 +183,84 @@ def test_endpoint_error_does_not_stop_the_session(fake_nemo, fake_translator):
     assert "HTTP 500" in error["message"]
     first_fr = next(e for e in events if e["type"] == "segment" and e["lang"] == "fr")
     assert all(e["segment_id"] != first_fr["id"] for e in events if e["type"] == "translation")
+
+
+def test_translation_endpoint_rejects_non_dict_and_non_string_text():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rabblefish.translation import TranslationEndpoint, TranslationError
+
+    body = b"null"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _reply(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._reply()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self._reply()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    ep = TranslationEndpoint(f"http://127.0.0.1:{srv.server_address[1]}")
+    try:
+        body = b"[]"
+        with pytest.raises(TranslationError, match="JSON object"):
+            ep._check()
+        body = json.dumps({"translations": [{"text": None}]}).encode()
+        with pytest.raises(TranslationError, match="bad response"):
+            ep._translate("bonjour", "fr", "en")
+        body = json.dumps({"translations": [{"text": 123}]}).encode()
+        with pytest.raises(TranslationError, match="bad response"):
+            ep._translate("bonjour", "fr", "en")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_translator_recheck_cooldown_avoids_check_storm():
+    import asyncio
+
+    from rabblefish.translation import TranslationError, Translator
+
+    class CountingDownEndpoint:
+        def __init__(self):
+            self.checks = 0
+
+        async def check(self):
+            self.checks += 1
+            raise TranslationError("down")
+
+        async def translate(self, text, source, target):
+            raise AssertionError("should not translate while down")
+
+    async def run():
+        ep = CountingDownEndpoint()
+        events = []
+        tr = Translator(ep, "en", events.append)
+        tr.start()
+        for i in range(10):
+            tr.submit(
+                {"id": f"s/{i}", "speaker_id": "s#1", "source_key": "s", "lang": "fr", "text": "x"}
+            )
+        await tr.stop(2.0)
+        return ep.checks, events
+
+    checks, events = asyncio.run(run())
+    # Only the initial check ran; the 10 segments during cooldown did not hammer /v1/models.
+    assert checks == 1
+    assert len(events) == 1 and events[0]["state"] == "error"

@@ -125,20 +125,60 @@ def _check(key: str, value: Any, where: str) -> Any:
         if not isinstance(value, str) or not value.strip():
             raise bad("must be a non-empty string")
         value = value.strip()
-        if key == "asr_endpoint_url" and urllib.parse.urlsplit(value).scheme not in ("ws", "wss"):
-            raise bad("must start with ws:// or wss://")
-        if key == "translation_endpoint_url" and urllib.parse.urlsplit(value).scheme not in (
-            "http",
-            "https",
-        ):
-            raise bad("must start with http:// or https://")
+        if key == "asr_endpoint_url":
+            try:
+                parts = urllib.parse.urlsplit(value)
+            except ValueError as e:
+                raise bad("is not a valid URL") from e
+            try:
+                port = parts.port
+            except ValueError as e:
+                raise bad("has an invalid port") from e
+            if port == 0:
+                raise bad("has an invalid port")
+            if (
+                parts.scheme not in ("ws", "wss")
+                or not parts.hostname
+                or any(c.isspace() for c in parts.netloc)
+            ):
+                raise bad("must start with ws:// or wss:// and include a host")
+        if key == "translation_endpoint_url":
+            try:
+                parts = urllib.parse.urlsplit(value)
+            except ValueError as e:
+                raise bad("is not a valid URL") from e
+            try:
+                port = parts.port
+            except ValueError as e:
+                raise bad("has an invalid port") from e
+            if port == 0:
+                raise bad("has an invalid port")
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.hostname
+                or any(c.isspace() for c in parts.netloc)
+            ):
+                raise bad("must start with http:// or https:// and include a host")
         return value.rstrip("/") if key != "host" else value
     if key == "detect_languages":
         if not isinstance(value, list | tuple) or not all(isinstance(c, str) for c in value):
             raise bad('must be a list of language codes, for example ["en", "fr"]')
-        codes = tuple(c.strip().lower() for c in value if c.strip())
+        codes = tuple(dict.fromkeys(c.strip().lower() for c in value if c.strip()))
         if not codes:
             raise bad("must have at least one language code")
+        from lingua import IsoCode639_1
+
+        invalid = []
+        for code in codes:
+            try:
+                IsoCode639_1.from_str(code)
+            except ValueError:
+                invalid.append(code)
+        if invalid:
+            raise bad(
+                f"has unsupported ISO 639-1 language code(s): {', '.join(invalid)}"
+                ' (use 2-letter codes, for example ["en", "fr"])'
+            )
         return codes
     if key == "default_target_language":
         target = normalize_target(value) if isinstance(value, str) else None
@@ -165,6 +205,8 @@ def _check(key: str, value: Any, where: str) -> Any:
         value = float(value)
         if key == "silent_after_s" and value <= 0:
             raise bad("must be more than 0")
+        if key == "silence_dbfs" and value > 0:
+            raise bad("must be 0 or less (dBFS)")
         return value
     raise SettingsError(f"{where}: unknown key {key!r}; the keys are: {', '.join(KEYS)}")
 

@@ -116,12 +116,26 @@ def test_unknown_key(env):
         ('port = "8000"', "port must be a whole number"),
         ("port = 70000", "port must be a whole number"),
         ('asr_endpoint_url = "http://x:1"', "must start with ws:// or wss://"),
+        ('asr_endpoint_url = "ws://"', "include a host"),
+        ('asr_endpoint_url = "ws://:8080"', "include a host"),
+        ('asr_endpoint_url = "ws://[::1"', "not a valid URL"),
+        ('asr_endpoint_url = "ws://bad host:8080"', "include a host"),
+        ('asr_endpoint_url = "ws://host:0"', "invalid port"),
+        ('asr_endpoint_url = "ws://host:badport"', "invalid port"),
         ('translation_endpoint_url = "ws://x:1"', "must start with http:// or https://"),
+        ('translation_endpoint_url = "http://"', "include a host"),
+        ('translation_endpoint_url = "http://[::1"', "not a valid URL"),
+        ('translation_endpoint_url = "http://bad host:8080"', "include a host"),
+        ('translation_endpoint_url = "http://host:0"', "invalid port"),
         ('detect_languages = "en,fr"', "must be a list of language codes"),
         ("detect_languages = []", "at least one language code"),
+        ('detect_languages = ["en", "es-ES"]', "unsupported ISO 639-1"),
+        ('detect_languages = ["xx"]', "unsupported ISO 639-1"),
         ('default_target_language = "xx"', "not a supported Target language"),
         ('silent_after_s = "long"', "silent_after_s must be a number"),
         ("silent_after_s = 0", "must be more than 0"),
+        ("silence_dbfs = 1", "must be 0 or less"),
+        ("silence_dbfs = 0.5", "must be 0 or less"),
         ('host = ""', "host must be a non-empty string"),
     ],
 )
@@ -161,3 +175,10 @@ def test_static_dir_override_and_checkout(tmp_path):
     found = static_dir({})
     # In the checkout (no installed copy in rabblefish/static): frontend/dist if it is built.
     assert found is None or found.name in ("static", "dist")
+
+
+def test_detect_languages_are_deduplicated_and_zero_dbfs_is_allowed(env):
+    write_config(env, 'detect_languages = ["EN", "fr", "en"]\nsilence_dbfs = 0\n')
+    s = load_settings(env)
+    assert s.detect_languages == ("en", "fr")
+    assert s.silence_dbfs == 0.0

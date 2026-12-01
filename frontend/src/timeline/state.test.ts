@@ -83,9 +83,10 @@ describe('reducer', () => {
     expect(next.session).toEqual({ state: 'started', startedAt: 200, targetLang: null })
   })
 
-  it('keeps the transcript and clears the Partial texts when the Session stops', () => {
+  it('keeps the transcript and clears the Partial texts and Source statuses when the Session stops', () => {
     const s = run([
       { type: 'session', state: 'started', started_at: 100 },
+      { type: 'source_status', source_key: 'mon', state: 'error', message: 'disconnected', warning: 'silent' },
       speaker('mon#1'),
       segment('a', 'mon#1', 1, 2),
       { type: 'partial', source_key: 'mon', text: 'x', audio_time: 3 },
@@ -93,6 +94,35 @@ describe('reducer', () => {
     ])
     expect(s.segmentOrder).toEqual(['a'])
     expect(s.partials).toEqual({})
+    expect(s.sourceStatus).toEqual({})
+  })
+
+  it('handles PartialEvent with null audio_time without NaN', () => {
+    const s = run([
+      speaker('mon#1'),
+      segment('a', 'mon#1', 1, 8.5),
+      { type: 'partial', source_key: 'mon', text: 'working', audio_time: null },
+    ])
+    expect(s.partials.mon.audioTime).toBe(8.5)
+    expect(s.partials.mon.since).toBe(8.5)
+    expect(Number.isFinite(s.partials.mon.audioTime)).toBe(true)
+    expect(Number.isFinite(s.partials.mon.since)).toBe(true)
+  })
+
+  it('records session sources from the session event and clears them on a new session', () => {
+    const s = run([
+      {
+        type: 'session',
+        state: 'started',
+        started_at: 100,
+        sources: [{ key: 'mic:usb', description: 'USB Mic', mode: 'single' }],
+      },
+    ])
+    expect(s.sessionSources).toEqual([{ key: 'mic:usb', description: 'USB Mic', mode: 'single' }])
+    const stopped = run([{ type: 'session', state: 'stopped', started_at: 100 }], s)
+    expect(stopped.sessionSources).toEqual([{ key: 'mic:usb', description: 'USB Mic', mode: 'single' }])
+    const next = run([{ type: 'session', state: 'started', started_at: 200 }], stopped)
+    expect(next.sessionSources).toEqual([])
   })
 
   it('records the clock offset from a heartbeat', () => {

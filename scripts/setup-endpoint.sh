@@ -9,6 +9,8 @@
 # See docs/endpoint.md.
 
 set -euo pipefail
+# Disable Bash 5.2+ '&' replacement expansion in ${var//pat/rep}.
+shopt -u patsub_replacement 2>/dev/null || true
 
 readonly NEMO_VERSION="0.3.0"
 readonly NEMO_REPO="https://github.com/NVIDIA/NeMo-Speech.cpp"
@@ -180,13 +182,17 @@ case $backend in
 vulkan | cuda | cpu) ;;
 *) die "unknown backend '$backend'. Use vulkan, cuda or cpu." ;;
 esac
+if [[ -z $host || $host == -* || ! $host =~ ^[A-Za-z0-9._:-]+$ ]]; then
+	die "--host must be an IP address or hostname: '$host'."
+fi
 if ! [[ $port =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
 	die "--port must be a number from 1 to 65535."
 fi
 if ! [[ $threads =~ ^[0-9]+$ ]] || ((threads < 1)); then
 	die "--threads must be a positive number."
 fi
-[[ $prefix != *[[:space:]]* ]] || die "the prefix must not contain spaces: '$prefix'."
+[[ -n $prefix ]] || die "--prefix must not be empty."
+[[ $prefix != *[[:space:]\"\'\$\`\\]* ]] || die "the prefix must not contain spaces or shell quotes: '$prefix'."
 [[ $prefix == /* ]] || prefix="$PWD/$prefix"
 
 [[ $(uname -s) == Linux ]] || die "this script supports Linux only."
@@ -228,9 +234,21 @@ mkdir -p "$downloads" "$models" "$prefix/bin"
 # Download URL $1 to file $2 with resume. Write to $2.part and move it into
 # place only when the download completes.
 fetch() {
-	local url=$1 out=$2
-	curl -fL --retry 3 --retry-delay 5 -C - --progress-bar -o "$out.part" "$url" ||
-		die "download failed: $url"
+	local url=$1 out=$2 code=0 http_code=""
+	if [[ -f $out.part ]]; then
+		http_code=$(curl -fL --retry 3 --retry-delay 5 -C - --progress-bar -w '%{http_code}' -o "$out.part" "$url") || code=$?
+		if [[ $http_code == 416 || $code == 33 ]]; then
+			# Existing .part may already be complete or larger than remote: restart cleanly.
+			rm -f "$out.part"
+			curl -fL --retry 3 --retry-delay 5 --progress-bar -o "$out.part" "$url" ||
+				die "download failed: $url"
+		elif ((code != 0)); then
+			die "download failed: $url"
+		fi
+	else
+		curl -fL --retry 3 --retry-delay 5 --progress-bar -o "$out.part" "$url" ||
+			die "download failed: $url"
+	fi
 	mv -f "$out.part" "$out"
 }
 
@@ -287,18 +305,47 @@ step_binary() {
 # API. The sha256 is "-" when the API gives no LFS oid. Print nothing on
 # failure.
 hf_file_info() {
-	local repo=$1 file=$2 json piece oid size
+	local repo=$1 file=$2 json info size
 	json=$(curl -fsSL "$HF/api/models/$repo/tree/main" 2>/dev/null) || return 0
-	# Each "{" starts a new line. The "lfs" object then is on the same line
-	# as the "path" of its file: "oid":"...","size":N,...},"path":"FILE"}
-	piece=$(printf '%s' "$json" | tr '{' '\n' | grep -F "\"path\":\"$file\"" || true)
-	if [[ $piece =~ \"oid\":\"([0-9a-f]{64})\" ]]; then
-		oid=${BASH_REMATCH[1]}
-		[[ $piece =~ \"size\":([0-9]+) ]] && size=${BASH_REMATCH[1]}
-		[[ -n ${size:-} ]] && printf '%s %s\n' "$oid" "$size"
-		return 0
+	if command -v python3 >/dev/null 2>&1; then
+		info=$(
+			python3 -c '
+import json, re, sys
+target = sys.argv[1]
+data = json.load(sys.stdin)
+if isinstance(data, list):
+    for item in data:
+        if isinstance(item, dict) and item.get("path") == target:
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), dict) else {}
+            oid = lfs.get("oid")
+            size = lfs.get("size") if lfs.get("size") is not None else item.get("size")
+            if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                valid_oid = isinstance(oid, str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", oid))
+                print(oid.lower() if valid_oid else "-", size)
+            break
+' "$file" <<<"$json" 2>/dev/null || true
+		)
+		if [[ -n $info ]]; then
+			printf '%s\n' "$info"
+			return 0
+		fi
+	elif command -v jq >/dev/null 2>&1; then
+		info=$(
+			jq -r --arg f "$file" '
+				if type == "array" then .[] else empty end |
+				select(type == "object" and .path == $f) |
+				(.lfs.size // .size) as $sz |
+				select(($sz | type) == "number" and $sz >= 0) |
+				(if (.lfs.oid | type) == "string" and (.lfs.oid | test("^[0-9a-fA-F]{64}$"))
+				 then (.lfs.oid | ascii_downcase) else "-" end) + " " + ($sz | floor | tostring)
+			' <<<"$json" 2>/dev/null | head -n 1 || true
+		)
+		if [[ -n $info ]]; then
+			printf '%s\n' "$info"
+			return 0
+		fi
 	fi
-	# No LFS oid: use the size from the download headers.
+	# No LFS oid or JSON parser unavailable: use the size from the download headers.
 	size=$(curl -fsSIL "$HF/$repo/resolve/main/$file" 2>/dev/null |
 		tr -d '\r' | sed -n 's/^x-linked-size: *//Ip' | tail -n 1 || true)
 	[[ -n $size ]] && printf -- '- %s\n' "$size"
@@ -356,8 +403,10 @@ step_translation() {
 	local src="$work/src" venv="$work/venv" part="$models/${NMT_FILE%.gguf}.part.gguf"
 	mkdir -p "$work/tmp"
 
-	local free_gib
-	free_gib=$(($(df -Pk "$work" | awk 'NR == 2 { print $4 }') / 1024 / 1024))
+	local free_kib free_gib
+	free_kib=$(df --output=avail -k "$work" 2>/dev/null | awk 'NR == 2 { print $1 }' || true)
+	[[ $free_kib =~ ^[0-9]+$ ]] || free_kib=$(df -Pk "$work" | awk 'NR == 2 { print $(NF-2) }')
+	free_gib=$((free_kib / 1024 / 1024))
 	((free_gib >= CONVERT_FREE_GIB)) ||
 		die "the conversion needs about $CONVERT_FREE_GIB GiB free under $prefix, but only $free_gib GiB is free. Free some space, or use --no-translation."
 

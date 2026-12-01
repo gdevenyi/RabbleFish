@@ -222,9 +222,12 @@ class LanguageIdentifier:
     def __init__(self, languages: list[str]) -> None:
         from lingua import IsoCode639_1, Language, LanguageDetectorBuilder
 
-        langs = [Language.from_iso_code_639_1(IsoCode639_1.from_str(c)) for c in languages]
+        unique = list(dict.fromkeys(c.strip().lower() for c in languages if c.strip()))
+        if not unique:
+            raise ValueError("detect_languages must have at least one language code")
+        langs = [Language.from_iso_code_639_1(IsoCode639_1.from_str(c)) for c in unique]
         if len(langs) == 1:
-            self._only = languages[0].lower()
+            self._only = unique[0]
             self._detector = None
         else:
             self._only = None
@@ -257,6 +260,13 @@ class Transcript:
     def apply(self, event: dict) -> None:
         kind = event["type"]
         if kind == "session":
+            if (
+                event.get("state") in ("stopped", "interrupted")
+                and "sources" not in event
+                and self.session is not None
+                and "sources" in self.session
+            ):
+                event = {**event, "sources": self.session["sources"]}
             self.session = event
             # Stopped, or (in a saved log) interrupted: no Source is connected or speaking.
             if event["state"] in ("stopped", "interrupted"):

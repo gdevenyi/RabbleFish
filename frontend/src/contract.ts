@@ -19,6 +19,12 @@ export interface Word {
   end: number
 }
 
+export interface SessionSource {
+  key: string
+  description: string
+  mode: SourceMode
+}
+
 export interface SessionEvent {
   type: 'session'
   /** "interrupted" is only in a saved Session: the app ended without a stop. */
@@ -29,6 +35,8 @@ export interface SessionEvent {
   target_lang?: string | null
   /** Unix time in seconds of the end ("stopped" and "interrupted" only). */
   ended_at?: number | null
+  /** Selected Sources of the Session (key, description, mode), when recorded. */
+  sources?: SessionSource[]
 }
 
 export interface SourceStatusEvent {
@@ -57,7 +65,7 @@ export interface PartialEvent {
   type: 'partial'
   source_key: string
   text: string
-  audio_time: number
+  audio_time: number | null
 }
 
 export interface SegmentEvent {

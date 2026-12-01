@@ -39,9 +39,10 @@ describe('past session', () => {
     expect(s.sources).toEqual([{ ...sources[0], selected: false }])
   })
 
-  it('clears the live state at an interrupted session event, like at a stop', () => {
+  it('clears the live state including sourceStatus at an interrupted session event, like at a stop', () => {
     const live: ServerEvent[] = [
       { type: 'session', state: 'started', started_at: 1000 },
+      { type: 'source_status', source_key: 'mon', state: 'error', message: 'lost', warning: 'muted' },
       { type: 'partial', source_key: 'mon', text: 'bon', audio_time: 1 },
       { type: 'translation_status', state: 'ready', target_lang: 'en' },
       { type: 'session', state: 'interrupted', started_at: 1000 },
@@ -51,7 +52,27 @@ describe('past session', () => {
       live.map((event) => ({ event, at: 1 })),
     )
     expect(s.partials).toEqual({})
+    expect(s.sourceStatus).toEqual({})
     expect(s.translationStatus).toBeNull()
+  })
+
+  it('uses recorded session sources in a past Session even when the device is unplugged', () => {
+    const withSources: PastSession = {
+      ...past,
+      events: [
+        {
+          type: 'session',
+          state: 'stopped',
+          started_at: 1000,
+          target_lang: 'en',
+          ended_at: 1010,
+          sources: [{ key: 'mon', description: 'Saved Monitor Name', mode: 'diarize' }],
+        },
+        ...past.events.slice(1),
+      ],
+    }
+    const s = reduceAll(initialState(), pastSessionEvents(withSources, [], 0))
+    expect(s.sessionSources).toEqual([{ key: 'mon', description: 'Saved Monitor Name', mode: 'diarize' }])
   })
 
   it('sends rename and merge to the past Session and applies the returned events', async () => {

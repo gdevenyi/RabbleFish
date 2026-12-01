@@ -232,3 +232,61 @@ def test_the_last_session_is_listed_after_stop(data_dir, fake_nemo, fake_transla
         live = c.get("/api/session/export").text
         past = c.get(f"/api/sessions/{d.name}/export").text
         assert live == past
+
+
+def test_export_uses_recorded_session_sources_for_descriptions_and_silent_sources():
+    t = Transcript()
+    t.apply(
+        {
+            "type": "session",
+            "state": "started",
+            "started_at": 1793356650.0,
+            "target_lang": "en",
+            "sources": [
+                {"key": "microphone:usb", "description": "USB Desk Mic", "mode": "single"},
+                {"key": "monitor:hdmi", "description": "Monitor of HDMI", "mode": "diarize"},
+            ],
+        }
+    )
+    t.apply(
+        {
+            "type": "speaker",
+            "id": "microphone:usb#0",
+            "source_key": "microphone:usb",
+            "label": "USB Desk Mic",
+            "display_name": None,
+        }
+    )
+    t.apply(
+        {
+            "type": "segment",
+            "id": "microphone:usb/1",
+            "source_key": "microphone:usb",
+            "speaker_id": "microphone:usb#0",
+            "start": 1.0,
+            "end": 2.0,
+            "text": "Hello world.",
+            "words": [{"w": "Hello", "start": 1.0, "end": 1.5}],
+            "lang": "en",
+        }
+    )
+    t.apply(
+        {
+            "type": "session",
+            "state": "stopped",
+            "started_at": 1793356650.0,
+            "target_lang": "en",
+            "ended_at": 1793356660.0,
+        }
+    )
+    exp = SessionExport(t, SESSION_ID, now=NOW, tz=UTC)
+    md = exp.markdown()
+    assert "- **Sources:** USB Desk Mic, Monitor of HDMI" in md
+    doc = exp.document()
+    validate(doc)
+    assert doc["session"]["sources"] == ["microphone:usb", "monitor:hdmi"]
+
+
+def test_format_duration_clamps_negative_seconds_to_zero():
+    assert format_duration(-1.0) == "0 s"
+    assert format_duration(-100.0) == "0 s"

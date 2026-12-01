@@ -14,7 +14,12 @@ from pydantic import BaseModel
 
 from rabblefish import __version__
 from rabblefish.capture import Capture
-from rabblefish.endpoint_status import RECHECK_S, check_endpoint, initial_status
+from rabblefish.endpoint_status import (
+    READY_RECHECK_S,
+    RECHECK_S,
+    check_endpoint,
+    initial_status,
+)
 from rabblefish.export import SessionExport
 from rabblefish.nemo import NemoEndpoint
 from rabblefish.pipeline import CaptureFactory, Session
@@ -31,6 +36,9 @@ from rabblefish.translation import (
 )
 
 HEARTBEAT_INTERVAL_S = 1.0
+WS_CLIENT_QUEUE_MAX = 2048
+WATCHER_RETRY_MIN_S = 1.0
+WATCHER_RETRY_MAX_S = 10.0
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +76,23 @@ def default_setting(source: Source) -> SourceSetting:
     return SourceSetting(mode="single" if source.kind == "microphone" else "diarize")
 
 
+class _Client:
+    __slots__ = ("queue", "overflowed")
+
+    def __init__(self, maxsize: int) -> None:
+        self.queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=maxsize)
+        self.overflowed = False
+
+
+def _close_log_safe(session_log: SessionLog | None) -> None:
+    if session_log is None:
+        return
+    try:
+        session_log.close()
+    except OSError as e:
+        log.error("cannot close the session log: %s", e)
+
+
 class Hub:
     """The current Sources, their settings, the Session, and the connected UI sockets."""
 
@@ -78,11 +103,12 @@ class Hub:
         self.settings: dict[str, SourceSetting] = {}  # by Source key; kept when a device goes
         self.transcript = Transcript()  # the current or last Session
         self.session: Session | None = None  # the running Session
+        self.lifecycle_lock = asyncio.Lock()
         self.store = store
         # The log of the current or last Session. It stays open after the stop, so that a
         # rename or a merge of the last Session is saved too, until the next start.
         self.log: SessionLog | None = None
-        self._clients: set[asyncio.Queue] = set()
+        self._clients: set[_Client] = set()
 
     def sources_payload(self) -> list[dict]:
         out = []
@@ -128,12 +154,19 @@ class Hub:
                 log.error("cannot write the session log: %s", e)
         self._broadcast(event)
 
-    def forget_last_session(self) -> None:
-        """The last Session was deleted: clear it. A new `hello` makes each UI clear its
-        state, as on a new connection; the snapshot that follows is empty."""
-        self.close_log()
+    def detach_log(self) -> SessionLog | None:
+        old = self.log
+        self.log = None
+        return old
+
+    def forget_last_session(self) -> SessionLog | None:
+        """The last Session was deleted: clear it and return its detached log to close.
+        A new `hello` makes each UI clear its state, as on a new connection; the snapshot
+        that follows is empty."""
+        old = self.detach_log()
         self.transcript.reset()
         self._broadcast(self.hello())
+        return old
 
     def hello(self) -> dict:
         return {
@@ -148,32 +181,45 @@ class Hub:
         self._broadcast(status)
 
     def close_log(self) -> None:
-        if self.log is not None:
-            self.log.close()
-            self.log = None
+        _close_log_safe(self.detach_log())
 
     def sync(self) -> None:
         """fsync the log and the saved audio of the Session."""
+        session_log = self.log
+        session = self.session
         try:
-            if self.log is not None:
-                self.log.sync()
-            if self.session is not None:
-                self.session.sync()
+            if session_log is not None:
+                session_log.sync()
+            if session is not None:
+                session.sync()
         except OSError as e:
             log.error("cannot sync the session files: %s", e)
 
     def _broadcast(self, msg: dict) -> None:
-        for q in self._clients:
-            q.put_nowait(msg)
+        stale: list[_Client] = []
+        for client in self._clients:
+            try:
+                client.queue.put_nowait(msg)
+            except asyncio.QueueFull:
+                client.overflowed = True
+                stale.append(client)
+        for client in stale:
+            log.warning("disconnecting slow WebSocket client (queue full)")
+            self._clients.discard(client)
+            while not client.queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    client.queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                client.queue.put_nowait(None)
 
-    def subscribe(self) -> tuple[asyncio.Queue, list[dict]]:
-        """Return a queue for the live events, and the snapshot that comes before them."""
-        q: asyncio.Queue = asyncio.Queue()
-        self._clients.add(q)
-        return q, self.transcript.snapshot()  # no await in between, so no event is lost
+    def subscribe(self) -> tuple[_Client, list[dict]]:
+        """Return a client handle for the live events, and the snapshot that comes before them."""
+        client = _Client(WS_CLIENT_QUEUE_MAX)
+        self._clients.add(client)
+        return client, self.transcript.snapshot()  # no await in between, so no event is lost
 
-    def unsubscribe(self, q: asyncio.Queue) -> None:
-        self._clients.discard(q)
+    def unsubscribe(self, client: _Client) -> None:
+        self._clients.discard(client)
 
 
 def check_merge(t: Transcript, merge: SpeakerMerge) -> None:
@@ -214,18 +260,27 @@ def renamed(t: Transcript, speaker_id: str, change: SpeakerUpdate) -> dict:
 async def _sync_loop(hub: Hub) -> None:
     while True:
         await asyncio.sleep(FSYNC_INTERVAL_S)
-        hub.sync()
+        await asyncio.to_thread(hub.sync)
 
 
 async def _endpoint_loop(hub: Hub, check: Callable[[], Awaitable[dict]], wake: asyncio.Event):
-    """Check the endpoint now, again when `wake` is set (a Session start), and every
-    RECHECK_S seconds while it is not ready. It never stops the app."""
+    """Check the endpoint now, again when `wake` is set (a Session start), every
+    RECHECK_S seconds while degraded or missing capabilities, and every READY_RECHECK_S
+    seconds while fully ready. It never stops the app."""
     while True:
         wake.clear()
         status = await check()
         before = hub.endpoint_status
-        if before is None or before.get("state") != status["state"]:
-            level = logging.INFO if status["state"] == "ready" else logging.WARNING
+        if (
+            before is None
+            or before.get("state") != status["state"]
+            or before.get("missing") != status["missing"]
+        ):
+            level = (
+                logging.INFO
+                if status["state"] == "ready" and not status["missing"]
+                else logging.WARNING
+            )
             log.log(
                 level,
                 "endpoint %s: %s%s",
@@ -234,16 +289,36 @@ async def _endpoint_loop(hub: Hub, check: Callable[[], Awaitable[dict]], wake: a
                 f" ({status['message']})" if status["message"] else "",
             )
         hub.set_endpoint_status(status)
-        timeout = None if status["state"] == "ready" else RECHECK_S
+        if status["state"] == "ready" and not status["missing"]:
+            timeout = READY_RECHECK_S
+        else:
+            timeout = RECHECK_S
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(wake.wait(), timeout)
 
 
 async def _run_watcher(watch: Watcher, hub: Hub) -> None:
-    try:
-        await watch(hub.registry, hub.broadcast_sources)
-    except FileNotFoundError:
-        log.warning("pw-dump not found: no PipeWire sources")
+    retry = WATCHER_RETRY_MIN_S
+    while True:
+        started = time.monotonic()
+        err: Exception | None = None
+        try:
+            await watch(hub.registry, hub.broadcast_sources)
+        except FileNotFoundError:
+            log.warning("pw-dump not found: no PipeWire sources")
+            return
+        except Exception as e:  # noqa: BLE001
+            err = e
+        if time.monotonic() - started >= WATCHER_RETRY_MAX_S:
+            retry = WATCHER_RETRY_MIN_S
+        if err is not None:
+            log.warning("PipeWire source watcher failed (%s); retrying in %.1f s", err, retry)
+        else:
+            log.warning("PipeWire source watcher ended; retrying in %.1f s", retry)
+        if hub.registry.clear():
+            await hub.broadcast_sources()
+        await asyncio.sleep(retry)
+        retry = min(retry * 2, WATCHER_RETRY_MAX_S)
 
 
 def create_app(
@@ -295,10 +370,11 @@ def create_app(
             asyncio.create_task(_endpoint_loop(hub, check, recheck)),
         ]
         yield
-        if hub.session is not None:
-            await hub.session.stop()
-            hub.session = None
-        hub.close_log()
+        async with hub.lifecycle_lock:
+            if hub.session is not None:
+                await hub.session.stop()
+                hub.session = None
+            await asyncio.to_thread(hub.close_log)
         for task in tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -333,7 +409,7 @@ def create_app(
 
     @app.patch("/api/sources/{key:path}")
     async def patch_source(key: str, change: SourceUpdate) -> list[dict]:
-        if hub.session is not None:
+        if hub.session is not None or hub.lifecycle_lock.locked():
             raise HTTPException(409, "source selection and mode are locked during a session")
         try:
             hub.update(key, change)
@@ -344,56 +420,58 @@ def create_app(
 
     @app.post("/api/session/start")
     async def start_session(start: SessionStart | None = None) -> dict:
-        if hub.session is not None:
-            raise HTTPException(409, "a session is running")
-        start = start or SessionStart()
-        requested = start.target_language
-        target = normalize_target(requested)
-        if target is None:
-            raise HTTPException(
-                400,
-                f"unsupported target language: {requested}; use one of "
-                + ", ".join(TARGET_LANGUAGES),
+        async with hub.lifecycle_lock:
+            if hub.session is not None:
+                raise HTTPException(409, "a session is running")
+            start = start or SessionStart()
+            requested = start.target_language
+            target = normalize_target(requested)
+            if target is None:
+                raise HTTPException(
+                    400,
+                    f"unsupported target language: {requested}; use one of "
+                    + ", ".join(TARGET_LANGUAGES),
+                )
+            sources = hub.selected_sources()
+            if not sources:
+                raise HTTPException(400, "no source is selected")
+            detect = await asyncio.to_thread(language_detector)
+            started_at = time.time()
+            try:
+                session_log = await asyncio.to_thread(store.create, started_at, auto_sync=False)
+            except OSError as e:
+                raise HTTPException(500, f"cannot create the session directory: {e}") from e
+            old_log = hub.detach_log()
+            if old_log is not None:
+                await asyncio.to_thread(_close_log_safe, old_log)
+            hub.transcript.reset()
+            hub.log = session_log  # before start(), which publishes the "started" event
+            hub.session = Session(
+                sources,
+                endpoint,
+                hub.publish,
+                capture_factory,
+                detect,
+                resolve_source=hub.registry.get,
+                translator=lambda publish: Translator(translation_endpoint, target, publish),
+                audio_dir=session_log.dir if start.save_audio else None,
+                started_at=started_at,
+                silence=(settings.silent_after_s, settings.silence_dbfs),
             )
-        sources = hub.selected_sources()
-        if not sources:
-            raise HTTPException(400, "no source is selected")
-        detect = await asyncio.to_thread(language_detector)
-        if hub.session is not None:  # started by another request in the meantime
-            raise HTTPException(409, "a session is running")
-        started_at = time.time()
-        try:
-            session_log = store.create(started_at)
-        except OSError as e:
-            raise HTTPException(500, f"cannot create the session directory: {e}") from e
-        hub.close_log()
-        hub.transcript.reset()
-        hub.log = session_log  # before start(), which publishes the "started" event
-        hub.session = Session(
-            sources,
-            endpoint,
-            hub.publish,
-            capture_factory,
-            detect,
-            resolve_source=hub.registry.get,
-            translator=lambda publish: Translator(translation_endpoint, target, publish),
-            audio_dir=session_log.dir if start.save_audio else None,
-            started_at=started_at,
-            silence=(settings.silent_after_s, settings.silence_dbfs),
-        )
-        hub.session.start()
-        recheck.set()  # the endpoint chip shows the state at this start too
-        return hub.session.event("started")
+            hub.session.start()
+            recheck.set()  # the endpoint chip shows the state at this start too
+            return hub.session.event("started")
 
     @app.post("/api/session/stop")
     async def stop_session() -> dict:
-        session = hub.session
-        if session is None:
-            raise HTTPException(409, "no session is running")
-        await session.stop()
-        hub.session = None
-        hub.sync()
-        return session.event("stopped")
+        async with hub.lifecycle_lock:
+            session = hub.session
+            if session is None:
+                raise HTTPException(409, "no session is running")
+            await session.stop()
+            await asyncio.to_thread(hub.sync)
+            hub.session = None
+            return session.event("stopped")
 
     @app.patch("/api/speakers/{speaker_id:path}")
     async def rename_speaker(speaker_id: str, change: SpeakerUpdate) -> dict:
@@ -420,37 +498,33 @@ def create_app(
     def running_id() -> str | None:
         return hub.log.id if hub.session is not None and hub.log is not None else None
 
-    def past(session_id: str) -> SavedSession:
+    async def past(session_id: str) -> SavedSession:
         if session_id == running_id():
             raise HTTPException(409, "this session is running")
-        saved = store.load(session_id)
+        saved = await asyncio.to_thread(store.load, session_id)
         if saved is None:
             raise HTTPException(404, f"unknown session: {session_id}")
         return saved
 
-    def record(session_id: str, event: dict) -> None:
+    async def record(session_id: str, event: dict) -> None:
         """Append a change to a past Session's log. For the last live Session, publish it,
         so that the /ws snapshot and the UIs have it too."""
         if hub.log is not None and session_id == hub.log.id:
             hub.publish(event)
+            await asyncio.to_thread(hub.sync)
         else:
-            store.append(session_id, event)
+            try:
+                await asyncio.to_thread(store.append, session_id, event)
+            except KeyError:
+                raise HTTPException(404, f"unknown session: {session_id}") from None
 
     @app.get("/api/sessions")
     async def list_sessions() -> list[dict]:
-        skip = running_id()
-        out = []
-        for sid in store.ids():
-            if sid == skip:
-                continue
-            saved = store.load(sid)
-            if saved is not None:
-                out.append(saved.summary())
-        return out
+        return await asyncio.to_thread(store.summaries, skip=running_id())
 
     @app.get("/api/sessions/{session_id}")
     async def open_session(session_id: str) -> dict:
-        saved = past(session_id)
+        saved = await past(session_id)
         return {**saved.summary(), "events": saved.transcript().snapshot()}
 
     @app.get("/api/sessions/{session_id}/export")
@@ -458,30 +532,37 @@ def create_app(
         """A saved Session. The running Session is exported as a snapshot of the moment."""
         if session_id == running_id():
             return export_response(hub.transcript, session_id, format)
-        saved = store.load(session_id)
+        saved = await asyncio.to_thread(store.load, session_id)
         if saved is None:
             raise HTTPException(404, f"unknown session: {session_id}")
         return export_response(saved.transcript(), session_id, format)
 
     @app.patch("/api/sessions/{session_id}/speakers/{speaker_id:path}")
     async def rename_past_speaker(session_id: str, speaker_id: str, change: SpeakerUpdate) -> dict:
-        event = renamed(past(session_id).transcript(), speaker_id, change)
-        record(session_id, event)
+        saved = await past(session_id)
+        event = renamed(saved.transcript(), speaker_id, change)
+        await record(session_id, event)
         return event
 
     @app.post("/api/sessions/{session_id}/speakers/merge")
     async def merge_past_speakers(session_id: str, merge: SpeakerMerge) -> dict:
-        check_merge(past(session_id).transcript(), merge)
+        saved = await past(session_id)
+        check_merge(saved.transcript(), merge)
         event = {"type": "merge", **merge.model_dump()}
-        record(session_id, event)
+        await record(session_id, event)
         return event
 
     @app.delete("/api/sessions/{session_id}", status_code=204)
     async def delete_session(session_id: str) -> Response:
-        past(session_id)
+        await past(session_id)
         if hub.log is not None and session_id == hub.log.id:
-            hub.forget_last_session()
-        store.delete(session_id)
+            if session_id == running_id() or hub.lifecycle_lock.locked():
+                raise HTTPException(409, "this session is running")
+            old_log = hub.forget_last_session()
+            if old_log is not None:
+                await asyncio.to_thread(_close_log_safe, old_log)
+        if not await asyncio.to_thread(store.delete, session_id):
+            raise HTTPException(404, f"unknown session: {session_id}")
         return Response(status_code=204)
 
     @app.websocket("/ws")
@@ -489,7 +570,7 @@ def create_app(
         """Send hello, the Source list (again after each change), the Session snapshot,
         then the live Session events and a heartbeat."""
         await ws.accept()
-        queue, snapshot = hub.subscribe()
+        client, snapshot = hub.subscribe()
         try:
             await ws.send_json(hub.hello())
             await ws.send_json({"type": "sources", "sources": hub.sources_payload()})
@@ -502,17 +583,22 @@ def create_app(
             while True:
                 timeout = max(0.0, next_beat - time.monotonic())
                 try:
-                    await ws.send_json(await asyncio.wait_for(queue.get(), timeout))
+                    msg = await asyncio.wait_for(client.queue.get(), timeout)
                 except TimeoutError:
                     seq += 1
                     await ws.send_json(
                         {"type": "heartbeat", "seq": seq, "server_time": time.time()}
                     )
-                    next_beat += HEARTBEAT_INTERVAL_S
-        except WebSocketDisconnect:
+                    next_beat = time.monotonic() + HEARTBEAT_INTERVAL_S
+                else:
+                    if msg is None or client.overflowed:
+                        await ws.close(code=1011, reason="client queue overflow")
+                        return
+                    await ws.send_json(msg)
+        except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
-            hub.unsubscribe(queue)
+            hub.unsubscribe(client)
 
     # Mounted last so that /api and /ws take precedence. In development Vite serves
     # the frontend, so the directory may not exist.

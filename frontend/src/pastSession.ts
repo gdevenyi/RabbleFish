@@ -6,7 +6,9 @@ import type { ReceivedEvent } from './timeline/state'
 
 /**
  * The events that build the state of a past Session from an empty state. `hello` clears
- * the transcript, and the current Sources (not selected) give the Source descriptions.
+ * the transcript, the current Sources (not selected) act as fallback descriptions for
+ * older logs, and any `sources` recorded on the past Session's `session` event take
+ * precedence in the reducer.
  */
 export function pastSessionEvents(past: PastSession, sources: SourceInfo[], at: number): ReceivedEvent[] {
   const events: ServerEvent[] = [

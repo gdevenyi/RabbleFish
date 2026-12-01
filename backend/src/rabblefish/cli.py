@@ -122,7 +122,11 @@ def cmd_export(args: argparse.Namespace, settings: Settings) -> int:
         if not body.endswith("\n"):
             sys.stdout.write("\n")
     else:
-        Path(args.output).write_text(body, encoding="utf-8")
+        try:
+            Path(args.output).write_text(body, encoding="utf-8")
+        except OSError as e:
+            print(f"rabblefish: export: cannot write {args.output}: {e}", file=sys.stderr)
+            return EXIT_NOT_FOUND
         print(f"Wrote {args.output}", file=sys.stderr)
     return 0
 
@@ -140,6 +144,24 @@ def cmd_reprocess(args: argparse.Namespace, settings: Settings) -> int:
     if given and args.diarizer != "pyannote":
         print(
             f"rabblefish: reprocess: {' and '.join(given)} needs --diarizer pyannote",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    for flag, value in hints.items():
+        if value is not None and value <= 0:
+            print(
+                f"rabblefish: reprocess: {flag} must be at least 1 (got {value})",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+    if (
+        args.min_speakers is not None
+        and args.max_speakers is not None
+        and args.min_speakers > args.max_speakers
+    ):
+        print(
+            f"rabblefish: reprocess: --min-speakers ({args.min_speakers}) cannot be greater"
+            f" than --max-speakers ({args.max_speakers})",
             file=sys.stderr,
         )
         return EXIT_USAGE

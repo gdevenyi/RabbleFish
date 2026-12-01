@@ -138,6 +138,10 @@ def test_snapshot_rename_and_merge(fake_nemo):
                 "state": "started",
                 "started_at": snap[0]["started_at"],
                 "target_lang": "en",
+                "sources": [
+                    {"key": "microphone:mic", "description": "Mic", "mode": "single"},
+                    {"key": "monitor:spk", "description": "Monitor of spk", "mode": "diarize"},
+                ],
             }
             kinds = [e["type"] for e in snap]
             assert kinds.index("source_status") < kinds.index("speaker") < kinds.index("segment")

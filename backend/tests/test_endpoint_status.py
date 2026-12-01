@@ -120,3 +120,103 @@ def test_config_gives_the_default_target_language(monkeypatch):
         assert config["translation_endpoint_url"] == "http://127.0.0.1:9"
         with c.websocket_connect("/ws") as ws:
             assert ws.receive_json()["default_target_language"] == "fr"
+
+
+def test_non_dict_json_from_endpoint_is_not_ready():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = b"null"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for body in (b"null", b"[]", b"123", b'"ok"'):
+            payload = body
+            s = check_endpoint(url, url)
+            assert s["state"] == "not_ready" and "JSON object" in s["message"]
+        payload = b'{"ready": true, "data": "not-a-list"}'
+        s = check_endpoint(url, url)
+        assert s["state"] == "not_ready" and "unexpected models list" in s["message"]
+        payload = b'{"ready": true, "data": [{"capability": ["unhashable"]}]}'
+        s = check_endpoint(url, url)
+        assert s["state"] == "not_ready" and "no transcription model" in s["message"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_endpoint_loop_rechecks_when_missing_capabilities_or_after_stop(monkeypatch):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import rabblefish.app as app_mod
+
+    monkeypatch.setattr(app_mod, "RECHECK_S", 0.05)
+    monkeypatch.setattr(app_mod, "READY_RECHECK_S", 0.05)
+
+    caps = ["transcription"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/ready":
+                body = json.dumps({"ready": True}).encode()
+            elif self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": c, "capability": c} for c in caps]}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    ws_url = f"ws://127.0.0.1:{srv.server_address[1]}"
+    try:
+        app = create_app(fake_watcher([]), asr_endpoint_url=ws_url)
+        with TestClient(app) as c:
+            first = wait_for_check(c)
+            assert first["state"] == "ready"
+            assert first["missing"] == ["diarization", "translation"]
+            # Endpoint gains the missing capabilities while ready: loop picks them up.
+            caps[:] = ["transcription", "diarization", "translation"]
+            for _ in range(100):
+                cur = c.get("/api/config").json()["endpoint_status"]
+                if cur["missing"] == []:
+                    break
+                time.sleep(0.02)
+            assert cur["state"] == "ready" and cur["missing"] == []
+            # Endpoint goes away while idle: loop detects it without needing a Session start.
+            srv.shutdown()
+            srv.server_close()
+            for _ in range(100):
+                cur = c.get("/api/config").json()["endpoint_status"]
+                if cur["state"] == "unreachable":
+                    break
+                time.sleep(0.02)
+            assert cur["state"] == "unreachable"
+    finally:
+        srv.shutdown()
+        srv.server_close()

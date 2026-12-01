@@ -25,11 +25,7 @@ LANGS = ("en", "fr")
 
 
 def make_pcm(path: Path, seconds: float = 0.5, rate: int = 16000) -> None:
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(rate)
-        wf.writeframes(b"\x00\x00" * int(rate * seconds))
+    path.write_bytes(b"\x00\x00" * int(rate * seconds))
 
 
 def make_session(data_dir: Path, files=("mic-001",)) -> tuple[str, Path]:
@@ -451,3 +447,359 @@ def test_reprocess_session_never_writes_over_the_session_inputs(tmp_path, monkey
             overwrite=True,
         )
     assert (directory / target).read_bytes() == before
+
+
+def test_words_to_events_fills_missing_speaker_labels_from_neighbours():
+    lang = LanguageIdentifier(list(LANGS))
+    words = [
+        {"word": "one", "start": 0.1, "end": 0.2, "speaker": None},
+        {"word": "two", "start": 0.2, "end": 0.3, "speaker": 1},
+        {"word": "three", "start": 0.3, "end": 0.4, "speaker": None},
+        {"word": "four", "start": 0.4, "end": 0.5, "speaker": 1},
+    ]
+    speakers, segments = words_to_events(words, "monitor:m", 0.0, lang)
+    assert len(speakers) == 1
+    assert len(segments) == 1
+    assert segments[0]["text"] == "one two three four"
+
+
+def test_reprocess_session_works_with_readonly_session_dir_and_writable_output(
+    tmp_path, monkeypatch
+):
+    sid, directory = make_session(tmp_path / "ro")
+    out_dir = tmp_path / "writable"
+    out_dir.mkdir()
+    output = out_dir / "out.jsonl"
+    words = [{"word": "hello", "start": 0.1, "end": 0.3, "speaker": 1}]
+    monkeypatch.setattr(reprocess, "transcribe_file", fake_transcribe_result(words))
+    directory.chmod(0o555)
+    try:
+        summary = reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            output=output,
+            languages=LANGS,
+        )
+        assert summary["segments"] == 1
+        assert output.is_file()
+    finally:
+        directory.chmod(0o755)
+
+
+def test_reprocess_session_validates_diarizer_before_converting_audio(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path)
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("conversion started before diarizer validation")
+
+    monkeypatch.setattr(reprocess, "pcm_to_wav", must_not_run)
+    with pytest.raises(ReprocessError, match="unknown diarizer"):
+        reprocess_session(
+            directory, binary="b", asr_model="m", diar_model="d", diarizer="bad", languages=LANGS
+        )
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--min-speakers", "0"],
+        ["--max-speakers", "-2"],
+        ["--min-speakers", "5", "--max-speakers", "2"],
+    ],
+)
+def test_cli_reprocess_rejects_invalid_speaker_bounds(capsys, tmp_path, monkeypatch, flags):
+    sid, _ = make_session(tmp_path / "data")
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("reprocess started with invalid speaker bounds")
+
+    monkeypatch.setattr(reprocess, "reprocess_session", must_not_run)
+    code = cli.main(
+        ["reprocess", sid, "--diarizer", "pyannote", "--nemo-speech", "/bin/true", *flags]
+    )
+    _, err = capsys.readouterr()
+    assert code == cli.EXIT_USAGE and "reprocess:" in err
+
+
+def test_reprocess_session_copies_session_event_and_respects_single_mode(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path, files=("mic-001", "mic-002", "mon-001"))
+    # Rewrite log with session event recording mic as single-speaker and mon as diarize.
+    events = [
+        {
+            "type": "session",
+            "state": "started",
+            "started_at": 1000.0,
+            "target_lang": "en",
+            "sources": [
+                {"key": "microphone:mic", "description": "Desk Mic", "mode": "single"},
+                {"key": "monitor:mon", "description": "Monitor of Speakers", "mode": "diarize"},
+            ],
+        },
+        {
+            "type": "audio_file",
+            "source_key": "microphone:mic",
+            "path": "audio/mic-001.pcm",
+            "start": 0.0,
+            "sample_rate": 16000,
+            "format": "s16le",
+        },
+        {
+            "type": "audio_file",
+            "source_key": "microphone:mic",
+            "path": "audio/mic-002.pcm",
+            "start": 5.0,
+            "sample_rate": 16000,
+            "format": "s16le",
+        },
+        {
+            "type": "audio_file",
+            "source_key": "monitor:mon",
+            "path": "audio/mon-001.pcm",
+            "start": 1.0,
+            "sample_rate": 16000,
+            "format": "s16le",
+        },
+        {
+            "type": "session",
+            "state": "stopped",
+            "started_at": 1000.0,
+            "target_lang": "en",
+            "ended_at": 1020.0,
+        },
+    ]
+    (directory / LOG_NAME).write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+
+    diar_models_seen = []
+
+    def transcribe(binary, wav, asr_model, diar_model, out_json):
+        diar_models_seen.append(diar_model)
+        return {"words": [{"word": "hello", "start": 0.1, "end": 0.3, "speaker": 1}]}
+
+    monkeypatch.setattr(reprocess, "transcribe_file", transcribe)
+    reprocess_session(directory, binary="b", asr_model="m", diar_model="d.gguf", languages=LANGS)
+    # Single-speaker mic files skip diarization; monitor file uses diar_model.
+    assert diar_models_seen == [None, None, "d.gguf"]
+    out = list(read_events(directory / "reprocessed.jsonl"))
+    t = Transcript()
+    for e in out:
+        t.apply(e)
+    assert t.session is not None and t.session["state"] == "stopped"
+    assert len(t.session["sources"]) == 2
+    assert t.snapshot()[0]["type"] == "session"
+    # Single-speaker mic gets one Speaker (#r0) labelled with its saved description across files.
+    assert t.speakers["microphone:mic#r0"]["label"] == "Desk Mic"
+    assert [s["speaker_id"] for s in t.segments if s["source_key"] == "microphone:mic"] == [
+        "microphone:mic#r0",
+        "microphone:mic#r0",
+    ]
+    assert "monitor:mon#r1" in t.speakers
+
+
+def test_reprocess_session_loads_pyannote_pipeline_once_and_unlinks_temp_wavs(
+    tmp_path, monkeypatch
+):
+    sid, directory = make_session(tmp_path, files=("a", "b", "c"))
+    loads = 0
+    wavs_at_step = []
+
+    class FakeTrack:
+        def __init__(self, start, end):
+            self.start, self.end = start, end
+
+    class FakeAnn:
+        def itertracks(self, yield_label=True):
+            return [(FakeTrack(0.0, 1.0), None, "SPEAKER_00")]
+
+    class FakeOut:
+        speaker_diarization = FakeAnn()
+
+    def fake_pipe(wav_path, **kwargs):
+        wav = Path(wav_path)
+        wavs_at_step.append(len(list(wav.parent.glob("*.wav"))))
+        return FakeOut()
+
+    def load_once():
+        nonlocal loads
+        loads += 1
+        return fake_pipe
+
+    monkeypatch.setattr(reprocess, "load_pyannote_pipeline", load_once)
+    monkeypatch.setattr(
+        reprocess,
+        "transcribe_file",
+        fake_transcribe_result([{"word": "hi", "start": 0.1, "end": 0.2}]),
+    )
+    summary = reprocess_session(
+        directory, binary="b", asr_model="m", diar_model="d", diarizer="pyannote", languages=LANGS
+    )
+    assert summary["files"] == 3
+    assert loads == 1
+    assert wavs_at_step == [1, 1, 1]  # previous temp WAVs were deleted before creating the next
+
+
+def test_label_words_with_turns_matches_bruteforce_reference_on_random_inputs():
+    import random
+
+    def brute_force(words, turns):
+        out = []
+        for w in words:
+            start, end = w.get("start") or 0.0, w.get("end") or 0.0
+            best, best_overlap = None, 0.0
+            for t_start, t_end, label in turns:
+                overlap = min(end, t_end) - max(start, t_start)
+                if overlap > best_overlap:
+                    best, best_overlap = label, overlap
+            if best is None and turns:
+                best = min(turns, key=lambda t: max(t[0] - end, start - t[1]))[2]
+            out.append({**w, "speaker": best})
+        return out
+
+    rng = random.Random(42)
+    for _ in range(200):
+        n_turns = rng.randint(0, 20)
+        turns = []
+        for idx in range(n_turns):
+            s = round(rng.uniform(0, 30), 2)
+            dur = 0.0 if rng.random() < 0.1 else round(rng.uniform(0.05, 5.0), 2)
+            turns.append((s, round(s + dur, 2), f"S{idx % 5}"))
+        words = []
+        for idx in range(rng.randint(1, 30)):
+            s = round(rng.uniform(-1, 35), 2)
+            dur = 0.0 if rng.random() < 0.15 else round(rng.uniform(0.05, 2.0), 2)
+            words.append({"word": f"w{idx}", "start": s, "end": round(s + dur, 2)})
+        assert label_words_with_turns(words, turns) == brute_force(words, turns)
+
+
+def test_load_audio_files_rejects_path_traversal_and_bad_sample_rate(tmp_path):
+    secret = tmp_path / "secret.pcm"
+    make_pcm(secret)
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    for bad_path in ("../secret.pcm", str(secret), "", "   "):
+        (session_dir / LOG_NAME).write_text(
+            json.dumps({"type": "audio_file", "source_key": "m", "path": bad_path, "start": 0.0})
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ReprocessError, match="invalid audio_file path"):
+            load_audio_files(session_dir)
+
+    audio_dir = session_dir / "audio"
+    audio_dir.mkdir()
+    make_pcm(audio_dir / "m.pcm")
+    for bad_rate in (0, -16000, True, "16000"):
+        (session_dir / LOG_NAME).write_text(
+            json.dumps(
+                {
+                    "type": "audio_file",
+                    "source_key": "m",
+                    "path": "audio/m.pcm",
+                    "start": 0.0,
+                    "sample_rate": bad_rate,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ReprocessError, match="invalid sample_rate"):
+            load_audio_files(session_dir)
+
+
+def test_reprocess_session_rejects_directory_output_before_converting(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path)
+    out_dir = tmp_path / "already_a_dir"
+    out_dir.mkdir()
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("conversion started before output path check")
+
+    monkeypatch.setattr(reprocess, "pcm_to_wav", must_not_run)
+    with pytest.raises(ReprocessError, match="is a directory"):
+        reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            output=out_dir,
+            overwrite=True,
+            languages=LANGS,
+        )
+
+
+def test_transcribe_file_rejects_non_dict_json(tmp_path, monkeypatch):
+    import subprocess
+
+    out_json = tmp_path / "out.json"
+    out_json.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
+    )
+    with pytest.raises(ReprocessError, match="expected a JSON object"):
+        reprocess.transcribe_file("nemo-speech", tmp_path / "a.wav", "m", None, out_json)
+
+
+def test_reprocess_session_never_writes_over_an_empty_input_pcm(tmp_path, monkeypatch):
+    sid, directory = make_session(tmp_path, files=("a", "b"))
+    empty_pcm = directory / "audio" / "a.pcm"
+    empty_pcm.write_bytes(b"")
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("the transcription started")
+
+    monkeypatch.setattr(reprocess, "transcribe_file", must_not_run)
+    with pytest.raises(ReprocessError, match="input of the reprocess"):
+        reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            languages=LANGS,
+            output=empty_pcm,
+            overwrite=True,
+        )
+    assert empty_pcm.read_bytes() == b""
+
+    # Symlink and relative path pointing at the empty input PCM are rejected too.
+    link = tmp_path / "out-link.jsonl"
+    link.symlink_to(empty_pcm)
+    with pytest.raises(ReprocessError, match="input of the reprocess"):
+        reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            languages=LANGS,
+            output=link,
+            overwrite=True,
+        )
+    monkeypatch.chdir(directory)
+    with pytest.raises(ReprocessError, match="input of the reprocess"):
+        reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            languages=LANGS,
+            output=Path("audio/a.pcm"),
+            overwrite=True,
+        )
+    assert empty_pcm.read_bytes() == b""
+
+    # Even when all audio files are empty, targeting an empty input is still rejected as an input.
+    (directory / "audio" / "b.pcm").write_bytes(b"")
+    with pytest.raises(ReprocessError, match="input of the reprocess"):
+        reprocess_session(
+            directory,
+            binary="b",
+            asr_model="m",
+            diar_model="d",
+            languages=LANGS,
+            output=empty_pcm,
+            overwrite=True,
+        )

@@ -101,7 +101,7 @@ def format_time(t: float) -> str:
 
 def format_duration(seconds: float) -> str:
     """ "45 s", "2 min 05 s" (as in the UI), and "1 h 02 min 05 s" after one hour."""
-    s = _round_half_up(seconds)
+    s = max(0, _round_half_up(seconds))
     h, m = s // 3600, s % 3600 // 60
     if h:
         return f"{h} h {m:02d} min {s % 60:02d} s"
@@ -143,6 +143,7 @@ class SessionExport:
         self.audio_files = t.audio_files
         self.duration = self._duration(session, now)
         self.sources = _sources(t)
+        self.source_descriptions = _source_descriptions(t)
 
     def _duration(self, session: dict, now: float) -> float:
         started_at, ended_at = session.get("started_at"), session.get("ended_at")
@@ -183,7 +184,8 @@ class SessionExport:
             header.append("- **State:** in progress (a snapshot; Partial text is left out)")
         elif self.interrupted:
             header.append("- **State:** interrupted (the app ended without a stop)")
-        header.append(f"- **Sources:** {', '.join(self.sources) or '—'}")
+        source_names = [self.source_descriptions.get(k, k) for k in self.sources]
+        header.append(f"- **Sources:** {', '.join(source_names) or '—'}")
         if self.target_lang:
             header.append(f"- **Target language:** {self.target_lang}")
         header.append(f"- **Speakers:** {self._speaker_list() or '—'}")
@@ -303,10 +305,29 @@ def _offset(d: datetime) -> str:
     return f"{sign}{h:02d}:{m:02d}"
 
 
+def _session_sources(t: Transcript) -> list[dict]:
+    session = t.session or {}
+    raw = session.get("sources")
+    if not isinstance(raw, list):
+        return []
+    return [s for s in raw if isinstance(s, dict) and isinstance(s.get("key"), str) and s["key"]]
+
+
+def _source_descriptions(t: Transcript) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for s in _session_sources(t):
+        desc = s.get("description")
+        if isinstance(desc, str) and desc.strip():
+            out[s["key"]] = desc
+    return out
+
+
 def _sources(t: Transcript) -> list[str]:
-    """The keys of the Sources of the Session: of the Speakers, then of the Segments and
-    the audio files. The log has no Source descriptions, so the keys are used."""
+    """The keys of the Sources of the Session: first those recorded in the Session event,
+    then any seen in Speakers, Segments, or audio files."""
     keys: dict[str, None] = {}
+    for s in _session_sources(t):
+        keys.setdefault(s["key"], None)
     for e in [*t.speakers.values(), *t.segments, *t.audio_files]:
         if e.get("source_key"):
             keys.setdefault(e["source_key"], None)

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ServerEvent } from '../contract'
 import { languageSwitches } from './language'
-import { buildModel, formatDuration, formatTime, liveEdge } from './model'
+import { buildModel, formatDuration, formatTime, liveEdge, sourceDescription, sourceMode } from './model'
 import { findOverlaps } from './overlap'
 import { initialState, reduceAll, type Segment } from './state'
 
@@ -107,10 +107,37 @@ describe('liveEdge', () => {
 })
 
 describe('format', () => {
-  it('formats times and durations', () => {
+  it('formats times and durations including sessions of one hour or more', () => {
     expect(formatTime(65.9)).toBe('01:05')
     expect(formatTime(3725)).toBe('1:02:05')
+    expect(formatDuration(0)).toBe('0 s')
+    expect(formatDuration(44.5)).toBe('45 s')
     expect(formatDuration(45)).toBe('45 s')
     expect(formatDuration(125)).toBe('2 min 05 s')
+    expect(formatDuration(3600)).toBe('1 h 00 min 00 s')
+    expect(formatDuration(3725)).toBe('1 h 02 min 05 s')
+  })
+})
+
+describe('recorded sessionSources fallback', () => {
+  it('uses sessionSources for descriptions, modes, and switchFrom even when unplugged', () => {
+    const events: ServerEvent[] = [
+      {
+        type: 'session',
+        state: 'stopped',
+        started_at: 100,
+        sources: [{ key: 'mic:unplugged', description: 'USB Headset', mode: 'single' }],
+      },
+      { type: 'speaker', id: 'mic:unplugged#0', source_key: 'mic:unplugged', label: 'USB Headset', display_name: null },
+      { type: 'segment', id: 's1', source_key: 'mic:unplugged', speaker_id: 'mic:unplugged#0', start: 0, end: 2, text: 'hello', words: [], lang: 'en' },
+      { type: 'segment', id: 's2', source_key: 'mic:unplugged', speaker_id: 'mic:unplugged#0', start: 3, end: 5, text: 'bonjour', words: [], lang: 'fr' },
+    ]
+    const state = reduceAll(initialState(), events.map((event) => ({ event, at: 0 })))
+    expect(sourceDescription(state, 'mic:unplugged')).toBe('USB Headset')
+    expect(sourceMode(state, 'mic:unplugged')).toBe('single')
+    const model = buildModel(state)
+    expect(model.groups[0].description).toBe('USB Headset')
+    expect(model.switchFrom.get('s2')).toBe('en')
+    expect(model.switchFrom.has('s1')).toBe(false)
   })
 })

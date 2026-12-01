@@ -15,11 +15,12 @@ export interface Api {
   updateSource(key: string, change: { selected?: boolean; mode?: SourceMode }): Promise<void>
 }
 
-async function send(method: string, url: string, body?: unknown): Promise<Response> {
+async function send(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
   const r = await fetch(url, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   })
   if (!r.ok) {
     let detail = ''
@@ -52,7 +53,7 @@ export const httpApi: Api = {
  */
 export interface SessionsApi {
   list(): Promise<PastSessionSummary[]>
-  open(id: string): Promise<PastSession>
+  open(id: string, signal?: AbortSignal): Promise<PastSession>
   renameSpeaker(id: string, speakerId: string, displayName: string | null): Promise<SpeakerEvent>
   mergeSpeakers(id: string, fromId: string, intoId: string): Promise<MergeEvent>
   remove(id: string): Promise<void>
@@ -62,7 +63,7 @@ const sessionUrl = (id: string) => `/api/sessions/${encodeURIComponent(id)}`
 
 export const httpSessionsApi: SessionsApi = {
   list: () => json(send('GET', '/api/sessions')),
-  open: (id) => json(send('GET', sessionUrl(id))),
+  open: (id, signal) => json(send('GET', sessionUrl(id), undefined, signal)),
   renameSpeaker: (id, speakerId, displayName) =>
     json(send('PATCH', `${sessionUrl(id)}/speakers/${encodeURIComponent(speakerId)}`, { display_name: displayName })),
   mergeSpeakers: (id, fromId, intoId) => json(send('POST', `${sessionUrl(id)}/speakers/merge`, { from_speaker_id: fromId, into_speaker_id: intoId })),

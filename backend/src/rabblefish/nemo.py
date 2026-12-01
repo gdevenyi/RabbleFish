@@ -7,6 +7,7 @@ equal to the number of Sources (see README.md).
 """
 
 import asyncio
+import contextlib
 import json
 import urllib.error
 import urllib.parse
@@ -23,6 +24,7 @@ FRAME_BYTES = SAMPLE_RATE * BYTES_PER_SAMPLE * FRAME_MS // 1000
 ENDPOINTING_MS = 800
 HTTP_TIMEOUT_S = 5.0
 OPEN_TIMEOUT_S = 10.0
+CLOSE_TIMEOUT_S = 2.0
 
 
 class EndpointError(RuntimeError):
@@ -32,9 +34,18 @@ class EndpointError(RuntimeError):
 class NemoEndpoint:
     def __init__(self, url: str) -> None:
         self.url = url.rstrip("/")
-        parts = urllib.parse.urlsplit(self.url)
-        if parts.scheme not in ("ws", "wss"):
-            raise ValueError(f"asr_endpoint_url must be ws:// or wss://: {url}")
+        try:
+            parts = urllib.parse.urlsplit(self.url)
+            port = parts.port
+        except ValueError as e:
+            raise ValueError(f"asr_endpoint_url is invalid: {url}") from e
+        if (
+            parts.scheme not in ("ws", "wss")
+            or not parts.hostname
+            or any(c.isspace() for c in parts.netloc)
+            or port == 0
+        ):
+            raise ValueError(f"asr_endpoint_url must be ws:// or wss:// with a host: {url}")
         http_scheme = "https" if parts.scheme == "wss" else "http"
         self.http_url = urllib.parse.urlunsplit((http_scheme, parts.netloc, parts.path, "", ""))
         self.realtime_url = self.url + REALTIME_PATH
@@ -43,18 +54,29 @@ class NemoEndpoint:
         url = self.http_url + path
         try:
             with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as r:
-                return json.loads(r.read())
+                data = json.loads(r.read())
         except urllib.error.HTTPError as e:
             raise EndpointError(f"{url}: HTTP {e.code}") from e
         except (OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
             raise EndpointError(f"{url}: {reason}") from e
+        if not isinstance(data, dict):
+            raise EndpointError(f"{url}: expected a JSON object")
+        return data
 
     def _check(self, diarize: bool) -> None:
         if not self._get_json("/ready").get("ready"):
             raise EndpointError(f"{self.http_url}/ready: the endpoint is not ready")
-        models = self._get_json("/v1/models").get("data") or []
-        capabilities = {m.get("capability") for m in models}
+        models = self._get_json("/v1/models").get("data")
+        if models is None:
+            models = []
+        if not isinstance(models, list):
+            raise EndpointError(f"{self.http_url}/v1/models: unexpected models list")
+        capabilities = {
+            cap
+            for m in models
+            if isinstance(m, dict) and isinstance((cap := m.get("capability")), str)
+        }
         needed = ["transcription"] + (["diarization"] if diarize else [])
         missing = [c for c in needed if c not in capabilities]
         if missing:
@@ -70,14 +92,29 @@ class NemoEndpoint:
             ws = await websockets.connect(
                 self.realtime_url, max_size=None, open_timeout=OPEN_TIMEOUT_S
             )
-        except (OSError, TimeoutError, websockets.InvalidHandshake) as e:
+        except (OSError, TimeoutError, websockets.WebSocketException) as e:
             raise EndpointError(f"{self.realtime_url}: {e}") from e
         conn = NemoConnection(ws)
         try:
             async with asyncio.timeout(OPEN_TIMEOUT_S):
                 await conn.configure(diarize)
+        except TimeoutError as e:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), CLOSE_TIMEOUT_S)
+            raise EndpointError(
+                f"{self.realtime_url}: timed out waiting for session.updated"
+            ) from e
+        except EndpointError:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), CLOSE_TIMEOUT_S)
+            raise
+        except (OSError, websockets.WebSocketException, ValueError) as e:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), CLOSE_TIMEOUT_S)
+            raise EndpointError(f"{self.realtime_url}: {e}") from e
         except BaseException:
-            await ws.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), CLOSE_TIMEOUT_S)
             raise
         return conn
 
@@ -104,18 +141,24 @@ class NemoConnection:
         while True:
             msg = await self.ws.recv()
             if isinstance(msg, str):
-                return json.loads(msg)
+                try:
+                    event = json.loads(msg)
+                except ValueError as e:
+                    raise EndpointError(f"invalid JSON from endpoint: {e}") from e
+                if not isinstance(event, dict):
+                    raise EndpointError("invalid event from endpoint: expected a JSON object")
+                return event
 
     async def configure(self, diarize: bool) -> None:
-        await self.ws.send(json.dumps(session_update(diarize)))
         try:
+            await self.ws.send(json.dumps(session_update(diarize)))
             while True:
                 event = await self._recv_event()
                 if event.get("type") == "session.updated":
                     return
                 if event.get("type") == "error":
                     raise EndpointError(f"session.update refused: {_error_text(event)}")
-        except websockets.ConnectionClosed as e:
+        except (websockets.WebSocketException, OSError) as e:
             raise EndpointError(f"the endpoint closed the session: {e}") from e
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -138,11 +181,18 @@ class NemoConnection:
         try:
             async for msg in self.ws:
                 if isinstance(msg, str):
-                    event = json.loads(msg)
+                    try:
+                        event = json.loads(msg)
+                    except ValueError as e:
+                        self.last_error = f"invalid JSON from endpoint: {e}"
+                        return
+                    if not isinstance(event, dict):
+                        self.last_error = "invalid event from endpoint: expected a JSON object"
+                        return
                     if event.get("type") == "error":
                         self.last_error = _error_text(event)
                     yield event
-        except websockets.ConnectionClosedError as e:
+        except (websockets.WebSocketException, OSError) as e:
             self.last_error = self.last_error or f"connection lost: {e}"
 
     async def close(self) -> None:

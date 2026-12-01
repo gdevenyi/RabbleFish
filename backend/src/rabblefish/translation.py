@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 TRANSLATIONS_PATH = "/v1/translations"
 CHECK_TIMEOUT_S = 5.0
 TRANSLATE_TIMEOUT_S = 60.0  # a 4B model on a busy laptop can be slow
+RECHECK_COOLDOWN_S = 10.0  # avoid hammering /v1/models on every Segment while down
 DEFAULT_TARGET_LANGUAGE = "en"
 
 # Riva-Translate-4B-Instruct-v2: English, and the languages it translates to and from
@@ -98,8 +99,20 @@ class TranslationError(RuntimeError):
 class TranslationEndpoint:
     def __init__(self, url: str) -> None:
         self.url = url.rstrip("/")
-        if urllib.parse.urlsplit(self.url).scheme not in ("http", "https"):
-            raise ValueError(f"translation_endpoint_url must be http:// or https://: {url}")
+        try:
+            parts = urllib.parse.urlsplit(self.url)
+            port = parts.port
+        except ValueError as e:
+            raise ValueError(f"translation_endpoint_url is invalid: {url}") from e
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or any(c.isspace() for c in parts.netloc)
+            or port == 0
+        ):
+            raise ValueError(
+                f"translation_endpoint_url must be http:// or https:// with a host: {url}"
+            )
 
     def _request(self, path: str, body: dict | None, timeout: float) -> dict:
         url = self.url + path
@@ -107,7 +120,7 @@ class TranslationEndpoint:
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read())
+                parsed = json.loads(r.read())
         except urllib.error.HTTPError as e:
             detail = ""
             with contextlib.suppress(Exception):
@@ -116,10 +129,15 @@ class TranslationEndpoint:
         except (OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
             raise TranslationError(f"{url}: {reason}") from e
+        if not isinstance(parsed, dict):
+            raise TranslationError(f"{url}: expected a JSON object")
+        return parsed
 
     def _check(self) -> None:
-        models = self._request("/v1/models", None, CHECK_TIMEOUT_S).get("data") or []
-        if not any(m.get("capability") == "translation" for m in models):
+        models = self._request("/v1/models", None, CHECK_TIMEOUT_S).get("data")
+        if not isinstance(models, list) or not any(
+            isinstance(m, dict) and m.get("capability") == "translation" for m in models
+        ):
             raise TranslationError(f"{self.url}/v1/models: no translation model")
 
     async def check(self) -> None:
@@ -130,9 +148,12 @@ class TranslationEndpoint:
         body = {"input": text, "source_language": source, "target_language": target}
         out = self._request(TRANSLATIONS_PATH, body, TRANSLATE_TIMEOUT_S)
         try:
-            return out["translations"][0]["text"]
+            translated = out["translations"][0]["text"]
         except (KeyError, IndexError, TypeError) as e:
             raise TranslationError(f"{self.url}{TRANSLATIONS_PATH}: bad response") from e
+        if not isinstance(translated, str):
+            raise TranslationError(f"{self.url}{TRANSLATIONS_PATH}: bad response")
+        return translated
 
     async def translate(self, text: str, source: str, target: str) -> str:
         return await asyncio.to_thread(self._translate, text, source, target)
@@ -150,6 +171,8 @@ class Translator:
         self._task: asyncio.Task | None = None
         self._state: str | None = None
         self._message: str | None = None
+        self._cooldown_until: float = 0.0
+        self._consecutive_translate_errors: int = 0
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -191,7 +214,9 @@ class Translator:
         except TranslationError as e:
             log.warning("translation: %s", e)
             self._status("error", str(e))
+            self._cooldown_until = time.monotonic() + RECHECK_COOLDOWN_S
             return False
+        self._cooldown_until = 0.0
         self._status("ready")
         return True
 
@@ -200,7 +225,9 @@ class Translator:
         while True:
             segment, source, queued = await self._queue.get()
             try:
-                if not ready:  # check again, at most once for each Segment
+                if not ready:
+                    if time.monotonic() < self._cooldown_until:
+                        continue
                     ready = await self._check()
                     if not ready:
                         continue
@@ -211,7 +238,11 @@ class Translator:
                     log.warning("translation of %s: %s", segment["id"], e)
                     self._status("error", str(e))
                     ready = False
+                    self._consecutive_translate_errors += 1
+                    if self._consecutive_translate_errors >= 2:
+                        self._cooldown_until = time.monotonic() + RECHECK_COOLDOWN_S
                     continue
+                self._consecutive_translate_errors = 0
                 now = time.monotonic()
                 log.info(
                     "translated %s (%s -> %s) in %.2f s, %.2f s after the segment",

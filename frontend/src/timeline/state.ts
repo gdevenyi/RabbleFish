@@ -1,7 +1,7 @@
 // The app state that the /ws events build, and the pure reducer for it.
 // The reducer is idempotent: the snapshot on connect can repeat events that the UI
 // already has, and the result is the same.
-import type { EndpointStatusEvent, ServerEvent, SourceInfo, SourceWarning, Word } from '../contract'
+import type { EndpointStatusEvent, ServerEvent, SessionSource, SourceInfo, SourceWarning, Word } from '../contract'
 
 export interface Speaker {
   id: string
@@ -108,6 +108,8 @@ export interface AppState {
   clockOffset: number
   sources: SourceInfo[]
   session: SessionInfo
+  /** Selected Sources recorded in the Session event (for descriptions/modes even if unplugged). */
+  sessionSources: SessionSource[]
   sourceStatus: Record<string, SourceStatus>
   speakers: Record<string, Speaker>
   segments: Record<string, Segment>
@@ -131,6 +133,7 @@ const PARTIAL_LEAD_S = 1.5
 
 const emptyTranscript = {
   session: { state: 'idle', startedAt: null, targetLang: null } as SessionInfo,
+  sessionSources: [] as SessionSource[],
   sourceStatus: {},
   speakers: {},
   segments: {},
@@ -150,6 +153,7 @@ export function reduceAll(state: AppState, batch: ReceivedEvent[]): AppState {
   if (batch.length === 0) return state
   const s: AppState = {
     ...state,
+    sessionSources: state.sessionSources,
     sourceStatus: { ...state.sourceStatus },
     speakers: { ...state.speakers },
     segments: { ...state.segments },
@@ -224,8 +228,10 @@ function apply(s: AppState, { event: e, at }: ReceivedEvent) {
     case 'session':
       if (e.state === 'started' && e.started_at !== s.session.startedAt && s.session.startedAt !== null) resetTranscript(s)
       s.session = { state: e.state, startedAt: e.started_at ?? s.session.startedAt, targetLang: e.target_lang ?? s.session.targetLang }
+      if (Array.isArray(e.sources)) s.sessionSources = e.sources
       if (e.state !== 'started') {
         s.partials = {}
+        s.sourceStatus = {}
         s.translationStatus = null
       }
       return
@@ -249,8 +255,10 @@ function apply(s: AppState, { event: e, at }: ReceivedEvent) {
         return
       }
       const old = s.partials[e.source_key]
-      const since = old ? old.since : Math.max(lastEndOfSource(s, e.source_key), e.audio_time - PARTIAL_LEAD_S)
-      s.partials[e.source_key] = { sourceKey: e.source_key, text: e.text, audioTime: e.audio_time, since }
+      const lastEnd = lastEndOfSource(s, e.source_key)
+      const audioTime = typeof e.audio_time === 'number' && Number.isFinite(e.audio_time) ? e.audio_time : (old?.audioTime ?? lastEnd)
+      const since = old ? old.since : Math.max(lastEnd, audioTime - PARTIAL_LEAD_S)
+      s.partials[e.source_key] = { sourceKey: e.source_key, text: e.text, audioTime, since }
       return
     }
     case 'segment': {

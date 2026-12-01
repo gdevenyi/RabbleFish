@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import './app.css'
 import { httpSessionsApi } from './api'
 import type { ServerEvent } from './contract'
@@ -9,7 +9,7 @@ import { formatStart, pastSessionApi, pastSessionEvents } from './pastSession'
 import { SourcesPanel } from './SourcesPanel'
 import { formatTime, liveEdge, sourceDescription } from './timeline/model'
 import { endpointChip, initialState, type ReceivedEvent, reduceAll, warningHint, warningLabel } from './timeline/state'
-import { Timeline } from './timeline/Timeline'
+import { MERGE_FADE_S, Timeline } from './timeline/Timeline'
 import { useBackendSocket } from './useBackendSocket'
 
 const CLOCK_TICK_MS = 250
@@ -19,6 +19,7 @@ export function App() {
   const onEvents = useCallback((batch: ReceivedEvent[]) => dispatch(batch), [])
   const { status, api } = useBackendSocket(onEvents)
   const [clientNow, setClientNow] = useState(() => Date.now() / 1000)
+  const [pastNow, setPastNow] = useState(() => Date.now() / 1000)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(true)
@@ -31,12 +32,48 @@ export function App() {
   const [pastRefresh, setPastRefresh] = useState(0)
   const [pastId, setPastId] = useState<string | null>(null)
   const [pastState, pastDispatch] = useReducer(reduceAll, undefined, initialState)
+  const openPastReq = useRef<{ seq: number; id: string; controller: AbortController } | null>(null)
+  const openPastSeq = useRef(0)
 
   const running = state.session.state === 'started'
+  // Only tick at 4 Hz while a live Session is running; when idle/stopped, schedule a single
+  // timeout only if a recent Merge column is still fading out.
   useEffect(() => {
-    const id = setInterval(() => setClientNow(Date.now() / 1000), CLOCK_TICK_MS)
-    return () => clearInterval(id)
-  }, [])
+    if (running) {
+      setClientNow(Date.now() / 1000)
+      const id = setInterval(() => setClientNow(Date.now() / 1000), CLOCK_TICK_MS)
+      return () => clearInterval(id)
+    }
+    const now = Date.now() / 1000
+    let maxExpire = 0
+    for (const m of state.merges) {
+      const expire = m.receivedAt + MERGE_FADE_S
+      if (expire > now) maxExpire = Math.max(maxExpire, expire)
+    }
+    if (maxExpire > now) {
+      const delayMs = Math.ceil((maxExpire - now) * 1000) + 50
+      const id = setTimeout(() => setClientNow(Date.now() / 1000), delayMs)
+      return () => clearTimeout(id)
+    }
+  }, [running, state.merges])
+
+  // Fade out any recent Merge performed in an open past Session without ticking at 4 Hz.
+  useEffect(() => {
+    const now = Date.now() / 1000
+    let maxExpire = 0
+    for (const m of pastState.merges) {
+      const expire = m.receivedAt + MERGE_FADE_S
+      if (expire > now) maxExpire = Math.max(maxExpire, expire)
+    }
+    if (maxExpire > now) {
+      const delayMs = Math.ceil((maxExpire - now) * 1000) + 50
+      const id = setTimeout(() => setPastNow(Date.now() / 1000), delayMs)
+      return () => clearTimeout(id)
+    }
+  }, [pastState.merges])
+
+  useEffect(() => () => openPastReq.current?.controller.abort(), [])
+
   // Close the Sources panel when a Session starts, to give the Timeline the room.
   useEffect(() => setSourcesOpen(!running), [running])
   // A stopped Session is a new past Session.
@@ -54,19 +91,36 @@ export function App() {
   const endpoint = state.endpointStatus ? endpointChip(state.endpointStatus) : null
   const anySelected = state.sources.some((s) => s.selected)
 
+  const cancelOpenPast = useCallback(() => {
+    openPastReq.current?.controller.abort()
+    openPastReq.current = null
+  }, [])
+
   const openPast = (id: string) => {
+    cancelOpenPast()
     setError(null)
+    const seq = ++openPastSeq.current
+    const controller = new AbortController()
+    openPastReq.current = { seq, id, controller }
     httpSessionsApi
-      .open(id)
+      .open(id, controller.signal)
       .then((past) => {
+        if (openPastReq.current?.seq !== seq) return
+        openPastReq.current = null
         // Time 0: the saved Merges are old, so the Timeline shows no "recent Merge" notice.
         pastDispatch(pastSessionEvents(past, state.sources, 0))
+        setPastNow(Date.now() / 1000)
         setPastId(id)
         setPastOpen(false)
       })
-      .catch(onError)
+      .catch((e) => {
+        if (controller.signal.aborted || openPastReq.current?.seq !== seq) return
+        openPastReq.current = null
+        onError(e)
+      })
   }
   const backToLive = () => {
+    cancelOpenPast()
     setPastId(null)
     setPastRefresh((n) => n + 1) // the list shows the renames and merges
   }
@@ -74,7 +128,11 @@ export function App() {
     () =>
       pastId === null
         ? null
-        : pastSessionApi(httpSessionsApi, pastId, (event: ServerEvent) => pastDispatch([{ event, at: Date.now() / 1000 }])),
+        : pastSessionApi(httpSessionsApi, pastId, (event: ServerEvent) => {
+            const now = Date.now() / 1000
+            setPastNow(now)
+            pastDispatch([{ event, at: now }])
+          }),
     [pastId],
   )
 
@@ -157,8 +215,14 @@ export function App() {
           Past sessions {pastOpen ? '▴' : '▾'}
         </button>
         {pastId === null && <ExportMenu sessionId={null} disabled={status === 'demo' || state.session.state === 'idle'} />}
-        <button className="sources-toggle" onClick={() => setSourcesOpen((o) => !o)} aria-expanded={sourcesOpen}>
-          Sources {sourcesOpen ? '▴' : '▾'}
+        <button
+          className="sources-toggle"
+          onClick={() => setSourcesOpen((o) => !o)}
+          aria-expanded={pastId === null && sourcesOpen}
+          disabled={pastId !== null}
+          title={pastId !== null ? 'Return to live view to configure Sources' : undefined}
+        >
+          Sources {pastId === null && sourcesOpen ? '▴' : '▾'}
         </button>
       </header>
       {error && (
@@ -172,7 +236,10 @@ export function App() {
           openId={pastId}
           refresh={pastRefresh}
           onOpen={openPast}
-          onDeleted={(id) => id === pastId && setPastId(null)}
+          onDeleted={(id) => {
+            if (openPastReq.current?.id === id) cancelOpenPast()
+            if (id === pastId) setPastId(null)
+          }}
           onError={onError}
         />
       )}
@@ -191,10 +258,10 @@ export function App() {
               ← Back to live
             </button>
           </div>
-          <Timeline key={pastId} state={pastState} clientNow={clientNow} api={pastApi} onError={onError} />
+          <Timeline key={pastId} state={pastState} clientNow={pastNow} api={pastApi} onError={onError} />
         </>
       ) : (
-        <Timeline state={state} clientNow={clientNow} api={api} onError={onError} />
+        <Timeline key={state.session.startedAt ?? 'idle'} state={state} clientNow={clientNow} api={api} onError={onError} />
       )}
     </div>
   )

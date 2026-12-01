@@ -8,6 +8,7 @@ and moves the anchor, so later chunks keep the correct time.
 """
 
 import asyncio
+import contextlib
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ BYTES_PER_SAMPLE = 2  # s16, mono
 CHUNK_BYTES = SAMPLE_RATE * BYTES_PER_SAMPLE // 10  # 100 ms
 REANCHOR_NS = 50_000_000
 NS_PER_S = 1_000_000_000
+TERMINATE_TIMEOUT_S = 2.0
 
 # Without these, WirePlumber can link the stream to another device with no error:
 # the default device when the target cannot be linked, another device when the
@@ -107,17 +109,26 @@ class Capture:
 
     async def chunks(self) -> AsyncIterator[AudioChunk]:
         """Yield chunks until the stream ends; raise CaptureError if pw-record fails."""
-        self._proc = await asyncio.create_subprocess_exec(
-            *pw_record_args(self.source),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert self._proc.stdout is not None and self._proc.stderr is not None
-        stderr_task = asyncio.create_task(self._proc.stderr.read())
+        if self._stopping:
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *pw_record_args(self.source),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as e:
+            raise CaptureError(f"pw-record for {self.source.key} could not start: {e}") from e
+        self._proc = proc
+        if self._stopping:
+            await self._terminate()
+            return
+        assert proc.stdout is not None and proc.stderr is not None
+        stderr_task = asyncio.create_task(proc.stderr.read())
         pending = b""
         eof = False
         try:
-            while data := await self._proc.stdout.read(CHUNK_BYTES):
+            while data := await proc.stdout.read(CHUNK_BYTES):
                 data = pending + data
                 usable = len(data) - len(data) % BYTES_PER_SAMPLE
                 pending = data[usable:]
@@ -127,16 +138,22 @@ class Capture:
             eof = True
         finally:
             if eof:
-                await self._proc.wait()  # pw-record ended: by stop(), or by itself
+                try:
+                    await asyncio.wait_for(proc.wait(), TERMINATE_TIMEOUT_S)
+                except TimeoutError:
+                    await self._terminate()
             else:
                 await self._terminate()  # the consumer stopped reading
-            self.stderr = await stderr_task
+            try:
+                self.stderr = await asyncio.wait_for(stderr_task, 1.0)
+            except TimeoutError:
+                stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stderr_task
         # pw-record exits with 1 also when we stop it, so only an unrequested exit is an error.
-        if not self._stopping and self._proc.returncode != 0:
+        if not self._stopping and proc.returncode != 0:
             msg = self.stderr.decode(errors="replace").strip()
-            raise CaptureError(
-                f"pw-record for {self.source.key} exited {self._proc.returncode}: {msg}"
-            )
+            raise CaptureError(f"pw-record for {self.source.key} exited {proc.returncode}: {msg}")
 
     async def stop(self) -> None:
         """Stop the capture; the running `chunks()` then ends without an error."""
@@ -144,9 +161,16 @@ class Capture:
         await self._terminate()
 
     async def _terminate(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            self._proc.terminate()
-            await self._proc.wait()
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), TERMINATE_TIMEOUT_S)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
 
 
 async def _record(keys: list[str], seconds: float, out_dir: str) -> int:

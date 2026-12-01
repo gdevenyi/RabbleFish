@@ -12,6 +12,7 @@ this changes.
 
 import asyncio
 import codecs
+import contextlib
 import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ SourceKind = Literal["microphone", "monitor"]
 NODE_TYPE = "PipeWire:Interface:Node"
 MICROPHONE_CLASSES = ("Audio/Source", "Audio/Source/Virtual")
 SINK_CLASS = "Audio/Sink"
+TERMINATE_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,10 @@ def node_muted(info: dict, kind: SourceKind) -> bool:
     `mute` when `monitor.channel-volumes` is on (the monitor then follows the sink volume,
     as in PulseAudio; this is the usual setting), and by `monitorMute`.
     """
-    props = (info.get("params") or {}).get("Props") or []
+    params = info.get("params")
+    props = params.get("Props") if isinstance(params, dict) else None
+    if not isinstance(props, list):
+        return False
     muted = False
     for p in props:
         if not isinstance(p, dict):
@@ -57,7 +62,10 @@ def node_muted(info: dict, kind: SourceKind) -> bool:
         if kind == "microphone":
             muted |= p.get("mute") is True
             continue
-        follows = _param(p.get("params") or [], "monitor.channel-volumes")
+        p_params = p.get("params")
+        follows = (
+            _param(p_params, "monitor.channel-volumes") if isinstance(p_params, list) else None
+        )
         muted |= p.get("monitorMute") is True
         muted |= p.get("mute") is True and follows is not False
     return muted
@@ -65,9 +73,12 @@ def node_muted(info: dict, kind: SourceKind) -> bool:
 
 def source_from_node(obj: dict) -> Source | None:
     """Return the Source for a pw-dump node object, or None if it is not one."""
-    if obj.get("type") != NODE_TYPE or not obj.get("info"):
+    info = obj.get("info")
+    if obj.get("type") != NODE_TYPE or not isinstance(info, dict):
         return None
-    props = obj["info"].get("props") or {}
+    props = info.get("props")
+    if not isinstance(props, dict):
+        return None
     media_class = props.get("media.class")
     if media_class in MICROPHONE_CLASSES:
         kind: SourceKind = "microphone"
@@ -77,13 +88,27 @@ def source_from_node(obj: dict) -> Source | None:
         return None
     name = props.get("node.name")
     serial = props.get("object.serial")
-    if name is None or serial is None:
+    if not isinstance(name, str) or not name or isinstance(serial, bool):
         return None
-    description = props.get("node.description") or props.get("node.nick") or name
+    if not isinstance(serial, int | str):
+        return None
+    try:
+        serial_int = int(serial)
+    except ValueError:
+        return None
+    raw_desc = props.get("node.description")
+    raw_nick = props.get("node.nick")
+    description = (
+        raw_desc
+        if isinstance(raw_desc, str) and raw_desc
+        else raw_nick
+        if isinstance(raw_nick, str) and raw_nick
+        else name
+    )
     if kind == "monitor":
         description = f"Monitor of {description}"
-    muted = node_muted(obj["info"], kind)
-    return Source(f"{kind}:{name}", kind, name, description, int(serial), muted)
+    muted = node_muted(info, kind)
+    return Source(f"{kind}:{name}", kind, name, description, serial_int, muted)
 
 
 class PwDumpStream:
@@ -126,8 +151,10 @@ class SourceRegistry:
         """Apply one pw-dump update. Return True if the Source list changed."""
         before = self.sources()
         for obj in objects:
+            if not isinstance(obj, dict):
+                continue
             obj_id = obj.get("id")
-            if obj_id is None:
+            if isinstance(obj_id, bool) or not isinstance(obj_id, int):
                 continue
             if obj.get("info") is None:
                 self._by_id.pop(obj_id, None)
@@ -145,15 +172,53 @@ class SourceRegistry:
     def get(self, key: str) -> Source | None:
         return next((s for s in self._by_id.values() if s.key == key), None)
 
+    def clear(self) -> bool:
+        """Drop all known nodes (e.g. when PipeWire restarts). Return True if any existed."""
+        if not self._by_id:
+            return False
+        self._by_id.clear()
+        return True
+
+
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), TERMINATE_TIMEOUT_S)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
 
 async def list_sources() -> list[Source]:
     """Return the current Sources once (`pw-dump` without monitoring)."""
     proc = await asyncio.create_subprocess_exec(
-        "pw-dump", "-N", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        "pw-dump", "-N", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
-    out, _ = await proc.communicate()
+    try:
+        out, err = await proc.communicate()
+    except BaseException:
+        await _terminate(proc)
+        raise
+    if proc.returncode != 0:
+        detail = err.decode("utf-8", errors="replace").strip()
+        msg = f"pw-dump exited with code {proc.returncode}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg)
+    if not out or not out.strip():
+        raise RuntimeError("pw-dump produced empty output")
+    try:
+        objects = json.loads(out)
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"pw-dump produced invalid JSON: {e}") from e
+    if not isinstance(objects, list) or not all(isinstance(o, dict) for o in objects):
+        raise RuntimeError("pw-dump produced unexpected JSON (expected a list of objects)")
     registry = SourceRegistry()
-    registry.apply(json.loads(out))
+    registry.apply(objects)
     return registry.sources()
 
 
@@ -167,6 +232,7 @@ async def watch_sources(
     assert proc.stdout is not None
     stream = PwDumpStream()
     decoder = codecs.getincrementaldecoder("utf-8")()
+    eof = False
     try:
         while chunk := await proc.stdout.read(65536):
             changed = False
@@ -174,7 +240,12 @@ async def watch_sources(
                 changed |= registry.apply(objects)
             if changed:
                 await on_change(registry.sources())
+        eof = True
     finally:
-        if proc.returncode is None:
-            proc.terminate()
-            await proc.wait()
+        if eof:
+            try:
+                await asyncio.wait_for(proc.wait(), TERMINATE_TIMEOUT_S)
+            except TimeoutError:
+                await _terminate(proc)
+        else:
+            await _terminate(proc)

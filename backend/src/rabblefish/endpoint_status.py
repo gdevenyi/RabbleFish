@@ -27,6 +27,7 @@ import urllib.request
 CAPABILITIES = ("transcription", "diarization", "translation")
 CHECK_TIMEOUT_S = 3.0
 RECHECK_S = 30.0
+READY_RECHECK_S = 60.0
 
 
 class _Unreachable(Exception):
@@ -35,21 +36,30 @@ class _Unreachable(Exception):
 
 def _get_json(url: str) -> dict:
     """The JSON body; raise _Unreachable when there is no answer, ValueError for an HTTP
-    error or a body that is not JSON."""
+    error or a body that is not a JSON object."""
     try:
         with urllib.request.urlopen(url, timeout=CHECK_TIMEOUT_S) as r:
-            return json.loads(r.read())
+            data = json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise ValueError(f"{url}: HTTP {e.code}") from e
     except (OSError, TimeoutError) as e:
         raise _Unreachable(f"{url}: {getattr(e, 'reason', e)}") from e
-    except json.JSONDecodeError as e:
+    except ValueError as e:
         raise ValueError(f"{url}: the answer is not JSON") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{url}: expected a JSON object")
+    return data
 
 
 def _capabilities(base_url: str) -> set[str]:
-    models = _get_json(base_url + "/v1/models").get("data") or []
-    return {m.get("capability") for m in models if isinstance(m, dict)}
+    models = _get_json(base_url + "/v1/models").get("data")
+    if models is None:
+        return set()
+    if not isinstance(models, list):
+        raise ValueError(f"{base_url}/v1/models: unexpected models list")
+    return {
+        cap for m in models if isinstance(m, dict) and isinstance((cap := m.get("capability")), str)
+    }
 
 
 def initial_status(asr_http_url: str, translation_url: str) -> dict:

@@ -16,10 +16,11 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from rabblefish.audio import AudioRecorder
+from rabblefish.audio import AudioRecorder, unique_stems
 from rabblefish.capture import BYTES_PER_SAMPLE, NS_PER_S, AudioChunk, Capture, CaptureError
 from rabblefish.level import SilenceDetector
 from rabblefish.nemo import EndpointError, NemoConnection, NemoEndpoint
@@ -32,7 +33,9 @@ log = logging.getLogger(__name__)
 RETRY_MIN_S = 1.0
 RETRY_MAX_S = 10.0
 COMMIT_TIMEOUT_S = 5.0
+CLOSE_TIMEOUT_S = 2.0
 TRANSLATION_DRAIN_S = 10.0  # at stop, the time to translate the last Segments
+SEND_QUEUE_MAX = 100  # 10 s of 100 ms chunks per live connection
 
 Publish = Callable[[dict], None]
 ResolveSource = Callable[[str], Source | None]  # the current Source for a key
@@ -45,6 +48,13 @@ class AudioCapture(Protocol):
 
 
 CaptureFactory = Callable[[Source], AudioCapture]
+
+
+@dataclass
+class _ActiveConnection:
+    conn: NemoConnection
+    queue: asyncio.Queue[tuple[int, bytes] | None]
+    abort: asyncio.Event
 
 
 class SourcePipeline:
@@ -72,14 +82,16 @@ class SourcePipeline:
         self.publish = publish
         self.capture_factory = capture_factory
         self.clock = clock
-        self._conn: NemoConnection | None = None
+        self._active: _ActiveConnection | None = None
         self._capture: AudioCapture | None = None
         self._stopping = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._capture_task: asyncio.Task | None = None
         self.silence = SilenceDetector(*(silence or ()))
-        self._state: str | None = None  # of the last source_status event
-        self._message: str | None = None
+        self._conn_state: str | None = None
+        self._conn_message: str | None = None
+        self._capture_error: str | None = None
+        self._pending_gap: dict | None = None
         # A Source that is muted at the start shows "muted" in its first event.
         self.silence.warning = "muted" if source.muted else None
 
@@ -98,17 +110,31 @@ class SourcePipeline:
             await self._capture.stop()
         if self._capture_task is not None:
             await _finish(self._capture_task, 2.0)
-        conn = self._conn
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                await conn.commit()
+        active = self._active
+        if active is not None:
+            try:
+                active.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                active.abort.set()
         if self._task is not None:
             await _finish(self._task, COMMIT_TIMEOUT_S)
         if self.recorder is not None:
-            self.recorder.close()
+            try:
+                await asyncio.to_thread(self.recorder.close)
+            except OSError as e:
+                log.error("%s: cannot close audio file: %s", self.key, e)
 
-    def _status(self, state: str, message: str | None = None, **extra) -> None:
-        self._state, self._message = state, message
+    def _emit_status(self) -> None:
+        if self._capture_error is not None:
+            state, message = "error", f"capture: {self._capture_error}"
+        elif self._conn_state is not None:
+            state, message = self._conn_state, self._conn_message
+        else:
+            return
+        extra: dict = {}
+        if state == "live" and self._pending_gap is not None:
+            extra["gap"] = self._pending_gap
+            self._pending_gap = None
         self.publish(
             {
                 "type": "source_status",
@@ -120,12 +146,24 @@ class SourcePipeline:
             }
         )
 
+    def _set_conn_status(
+        self, state: str, message: str | None = None, *, gap: dict | None = None
+    ) -> None:
+        self._conn_state, self._conn_message = state, message
+        if gap is not None:
+            self._pending_gap = gap
+        self._emit_status()
+
+    def _set_capture_error(self, message: str | None) -> None:
+        self._capture_error = message
+        self._emit_status()
+
     def _measure(self, chunk: AudioChunk) -> None:
         """Update the warning from one chunk; send it if it changed."""
         current = self.resolve_source(self.key) if self.resolve_source else None
         muted = (current or self.source).muted
-        if self.silence.feed(chunk, muted) and self._state is not None:
-            self._status(self._state, self._message)
+        if self.silence.feed(chunk, muted):
+            self._emit_status()
 
     def _session_time(self, ns: int) -> float:
         return round((ns - self.mapper.session_start_ns) / NS_PER_S, 3)
@@ -146,67 +184,136 @@ class SourcePipeline:
             try:
                 async for chunk in self._capture.chunks():
                     retry = RETRY_MIN_S
+                    if self._capture_error is not None:
+                        self._set_capture_error(None)
                     self._measure(chunk)
                     if self.recorder is not None:
+                        stale = self.recorder.detach_if_discontinuous(chunk)
+                        if stale is not None:
+                            try:
+                                await asyncio.to_thread(stale.close)
+                            except OSError as e:
+                                log.error("%s: cannot close audio file: %s", self.key, e)
                         self.recorder.write(chunk)
-                    conn = self._conn
-                    if conn is None:
+                    active = self._active
+                    if active is None:
                         continue  # not connected: the audio of the gap is lost
-                    self.mapper.audio(chunk.start_ns, len(chunk.pcm) // BYTES_PER_SAMPLE)
                     try:
-                        await conn.send_audio(chunk.pcm)
-                    except Exception:  # noqa: BLE001 - the reader sees the lost connection
-                        pass
+                        active.queue.put_nowait((chunk.start_ns, chunk.pcm))
+                    except asyncio.QueueFull:
+                        log.warning("%s: endpoint send queue full; reconnecting", self.key)
+                        active.conn.last_error = (
+                            active.conn.last_error or "endpoint send queue full"
+                        )
+                        if self._active is active:
+                            self._active = None
+                        active.abort.set()
             except CaptureError as e:
                 log.warning("%s", e)
-                self._status("error", f"capture: {e}")
+                self._set_capture_error(str(e))
+            except Exception as e:  # noqa: BLE001
+                log.exception("%s: unexpected capture failure", self.key)
+                self._set_capture_error(str(e))
             if self.recorder is not None:
-                self.recorder.capture_break()
+                await asyncio.to_thread(self.recorder.capture_break)
             if self._stopping.is_set() or await self._wait_stop(retry):
                 return
             retry = min(retry * 2, RETRY_MAX_S)
+
+    async def _send_loop(
+        self,
+        conn: NemoConnection,
+        queue: asyncio.Queue[tuple[int, bytes] | None],
+        abort: asyncio.Event,
+    ) -> None:
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    await conn.commit()
+                    return
+                start_ns, pcm = item
+                self.mapper.audio(start_ns, len(pcm) // BYTES_PER_SAMPLE)
+                await conn.send_audio(pcm)
+        except Exception as e:  # noqa: BLE001
+            conn.last_error = conn.last_error or f"send failed: {e}"
+            abort.set()
+
+    async def _read_events(self, conn: NemoConnection) -> None:
+        try:
+            async for event in conn.events():
+                for out in self.mapper.handle(event):
+                    self.publish(out)
+                if event.get("type") == "input_audio_buffer.committed" and (
+                    self._stopping.is_set()
+                ):
+                    return
+        except Exception as e:  # noqa: BLE001
+            log.exception("%s: unexpected error reading endpoint events", self.key)
+            conn.last_error = conn.last_error or str(e)
 
     async def _connection_loop(self) -> None:
         retry = RETRY_MIN_S
         lost_ns: int | None = None  # when the last connection was lost
         message: str | None = None
         while not self._stopping.is_set():
-            self._status("connecting", message)
+            self._set_conn_status("connecting", message)
             try:
                 await self.endpoint.check(self.diarize)
                 conn = await self.endpoint.connect(self.diarize)
             except EndpointError as e:
                 message = str(e)
-                self._status("error", message)
+                self._set_conn_status("error", message)
                 if await self._wait_stop(retry):
                     return
                 retry = min(retry * 2, RETRY_MAX_S)
                 continue
+            except Exception as e:  # noqa: BLE001
+                log.exception("%s: unexpected endpoint error", self.key)
+                message = str(e)
+                self._set_conn_status("error", message)
+                if await self._wait_stop(retry):
+                    return
+                retry = min(retry * 2, RETRY_MAX_S)
+                continue
+            if self._stopping.is_set():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(conn.close(), CLOSE_TIMEOUT_S)
+                return
             retry = RETRY_MIN_S
-            # No await between these two lines: the capture loop sends the next chunk
+            # No await between these two lines: the capture loop queues the next chunk
             # to the new connection, and the mapper times it from the new TimeMap.
             self.mapper.new_connection()
-            self._conn = conn
-            extra = {}
+            active = _ActiveConnection(
+                conn=conn,
+                queue=asyncio.Queue(maxsize=SEND_QUEUE_MAX),
+                abort=asyncio.Event(),
+            )
+            self._active = active
+            gap = None
             if lost_ns is not None:
                 now = self.clock()
-                extra["gap"] = {
+                gap = {
                     "start": self._session_time(lost_ns),
                     "end": self._session_time(now),
                 }
-            self._status("live", None, **extra)
+            self._set_conn_status("live", None, gap=gap)
+            reader = asyncio.create_task(self._read_events(conn))
+            sender = asyncio.create_task(self._send_loop(conn, active.queue, active.abort))
+            aborter = asyncio.create_task(active.abort.wait())
             try:
-                async for event in conn.events():
-                    for out in self.mapper.handle(event):
-                        self.publish(out)
-                    if event.get("type") == "input_audio_buffer.committed" and (
-                        self._stopping.is_set()
-                    ):
-                        break
+                await asyncio.wait({reader, aborter}, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                self._conn = None
+                if self._active is active:
+                    self._active = None
+                for task in (reader, sender, aborter):
+                    if not task.done():
+                        task.cancel()
+                for task in (reader, sender, aborter):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
                 with contextlib.suppress(Exception):
-                    await conn.close()
+                    await asyncio.wait_for(conn.close(), CLOSE_TIMEOUT_S)
             if self._stopping.is_set():
                 return
             lost_ns = self.clock()
@@ -253,6 +360,8 @@ class Session:
         self.publish = publish
         self.translator = translator(publish) if translator else None
         self.target_lang = self.translator.target_lang if self.translator else None
+        self._stop_task: asyncio.Task[None] | None = None
+        stems = unique_stems(source.key for source, _ in sources)
         self.pipelines = [
             SourcePipeline(
                 source,
@@ -271,7 +380,14 @@ class Session:
                 resolve_source,
                 None
                 if audio_dir is None
-                else AudioRecorder(audio_dir, source.key, self.start_ns, self.publish),
+                else AudioRecorder(
+                    audio_dir,
+                    source.key,
+                    self.start_ns,
+                    self.publish,
+                    stem=stems[source.key],
+                    auto_sync=False,
+                ),
                 silence,
             )
             for source, diarize in sources
@@ -283,12 +399,21 @@ class Session:
             self.translator.submit(event)
 
     def event(self, state: str) -> dict:
-        event = {
+        event: dict = {
             "type": "session",
             "state": state,
             "started_at": self.started_at,
             "target_lang": self.target_lang,
         }
+        if state == "started":
+            event["sources"] = [
+                {
+                    "key": p.source.key,
+                    "description": p.source.description,
+                    "mode": "diarize" if p.diarize else "single",
+                }
+                for p in self.pipelines
+            ]
         if state == "stopped":
             event["ended_at"] = self.ended_at
         return event
@@ -306,9 +431,14 @@ class Session:
         for p in self.pipelines:
             p.start()
 
-    async def stop(self) -> None:
+    async def _stop(self) -> None:
         await asyncio.gather(*(p.stop() for p in self.pipelines))
         if self.translator is not None:
             await self.translator.stop(TRANSLATION_DRAIN_S)
         self.ended_at = round(time.time(), 3)
         self.publish(self.event("stopped"))
+
+    async def stop(self) -> None:
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._stop())
+        await asyncio.shield(self._stop_task)

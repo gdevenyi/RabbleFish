@@ -108,6 +108,12 @@ def test_export_unknown_session(capsys, recorded):
     assert code == 1 and "unknown session" in err
 
 
+def test_export_unwritable_output_is_clean_error(capsys, recorded, tmp_path):
+    target = tmp_path / "no-such-dir" / "out.md"
+    code, out, err = run(capsys, "export", SESSION_ID, "-o", str(target))
+    assert code == 1 and out == "" and "cannot write" in err
+
+
 def test_config_shows_the_sources(capsys, monkeypatch, tmp_path):
     path = tmp_path / "config" / "rabblefish" / "config.toml"
     path.parent.mkdir(parents=True)

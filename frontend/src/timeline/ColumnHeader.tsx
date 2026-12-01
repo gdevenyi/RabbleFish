@@ -1,4 +1,4 @@
-import { type CSSProperties, useState } from 'react'
+import { type CSSProperties, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { Api } from '../api'
 import { formatTime, nameOf, type SourceGroup } from './model'
 import { Popover } from './Popover'
@@ -23,12 +23,32 @@ interface Common {
 }
 
 /** Edits the Display name. An empty name removes it, and the generated label shows again. */
-function NameEditor({ sp, api, onError, onDone, autoFocus }: Pick<Common, 'sp' | 'api' | 'onError'> & { onDone: () => void; autoFocus?: boolean }) {
+function NameEditor({
+  sp,
+  api,
+  onError,
+  onDone,
+  autoFocus,
+  closeOnBlur = true,
+}: Pick<Common, 'sp' | 'api' | 'onError'> & { onDone: () => void; autoFocus?: boolean; closeOnBlur?: boolean }) {
   const [value, setValue] = useState(sp.displayName ?? '')
-  const save = () => {
+  const lastSaved = useRef<string | null>(sp.displayName)
+  const cancelled = useRef(false)
+  useEffect(() => {
+    lastSaved.current = sp.displayName
+  }, [sp.displayName])
+
+  const commit = () => {
+    if (cancelled.current) return
     const next = value.trim() || null
-    if (next !== sp.displayName) api.renameSpeaker(sp.id, next).catch(onError)
-    onDone()
+    const prev = lastSaved.current
+    if (next !== prev) {
+      lastSaved.current = next
+      api.renameSpeaker(sp.id, next).catch((e) => {
+        if (lastSaved.current === next) lastSaved.current = prev
+        onError(e)
+      })
+    }
   }
   return (
     <input
@@ -37,11 +57,26 @@ function NameEditor({ sp, api, onError, onDone, autoFocus }: Pick<Common, 'sp' |
       placeholder={sp.label}
       value={value}
       autoFocus={autoFocus}
-      onChange={(e) => setValue(e.target.value)}
-      onBlur={save}
+      onChange={(e) => {
+        cancelled.current = false
+        setValue(e.target.value)
+      }}
+      onBlur={() => {
+        commit()
+        if (closeOnBlur) onDone()
+      }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') save()
-        if (e.key === 'Escape') onDone()
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          commit()
+          e.currentTarget.blur()
+          onDone()
+        } else if (e.key === 'Escape') {
+          e.preventDefault()
+          cancelled.current = true
+          setValue(sp.displayName ?? '')
+          onDone()
+        }
       }}
     />
   )
@@ -100,8 +135,59 @@ export interface HeaderColumn {
   wide: boolean
   pinned: boolean
   active: boolean
+  /** Horizontal offset of the Column in px, so an open Popover repositions on column shifts. */
+  x?: number
   /** Set for a Speaker that a Merge removed a moment ago (the Column fades out). */
   mergedInto?: Speaker
+}
+
+export function pinAction(col: Pick<HeaderColumn, 'wide' | 'pinned'>): { label: string; title: string } {
+  if (!col.wide) return { label: 'Expand and pin', title: 'Expand and pin the Column' }
+  if (col.pinned) return { label: 'Unpin', title: 'Unpin: collapse the Column when the Speaker is idle' }
+  return { label: 'Collapse', title: 'Collapse the Column' }
+}
+
+export function popoverRepositionKey(mode: 'menu' | 'merge', col: Pick<HeaderColumn, 'wide' | 'x'>, width: number): string {
+  return `${mode}:${col.wide ? 1 : 0}:${width}:${col.x ?? ''}`
+}
+
+export function ColumnMenu({
+  col,
+  sp,
+  api,
+  onError,
+  last,
+  onTogglePin,
+  onMerge,
+  onDone,
+}: Pick<Common, 'sp' | 'api' | 'onError'> & {
+  col: Pick<HeaderColumn, 'wide' | 'pinned'>
+  last: string
+  onTogglePin: () => void
+  onMerge: () => void
+  onDone: () => void
+}) {
+  const action = pinAction(col)
+  return (
+    <div className="tl-menu">
+      <div className="tl-menu-title">
+        {nameOf(sp)} <small>({sp.label})</small>
+      </div>
+      <label>
+        Display name
+        <NameEditor sp={sp} api={api} onError={onError} onDone={onDone} closeOnBlur={false} autoFocus />
+      </label>
+      <small>Last spoke {last}</small>
+      <div className="tl-row">
+        <button type="button" onClick={() => (onTogglePin(), onDone())} title={action.title}>
+          {action.label}
+        </button>
+        <button type="button" onClick={onMerge}>
+          Merge…
+        </button>
+      </div>
+    </div>
+  )
 }
 
 export function ColumnHeader({
@@ -112,9 +198,13 @@ export function ColumnHeader({
   ...common
 }: Common & { col: HeaderColumn; width: number; lastSpokeAt: number | undefined; onTogglePin: () => void }) {
   const { sp } = col
+  const headerRef = useRef<HTMLDivElement>(null)
   const [editing, setEditing] = useState(false)
   const [menu, setMenu] = useState<{ anchor: HTMLElement; mode: 'menu' | 'merge' } | null>(null)
-  const closeMenu = () => setMenu(null)
+  const closeMenu = useCallback(() => setMenu(null), [])
+  useEffect(() => {
+    if (!col.wide) setEditing(false)
+  }, [col.wide])
   const last = lastSpokeAt !== undefined ? formatTime(lastSpokeAt) : '—'
   const style = { ...hueStyle(sp), width }
 
@@ -127,76 +217,91 @@ export function ColumnHeader({
       </div>
     )
 
+  const action = pinAction(col)
   const popover = menu && (
-    <Popover anchor={menu.anchor} onClose={closeMenu} label={`Column ${nameOf(sp)}`}>
+    <Popover
+      anchor={menu.anchor}
+      fallbackAnchorRef={headerRef}
+      repositionKey={popoverRepositionKey(menu.mode, col, width)}
+      onClose={closeMenu}
+      label={`Column ${nameOf(sp)}`}
+    >
       {menu.mode === 'menu' ? (
-        <div className="tl-menu">
-          <div className="tl-menu-title">
-            {nameOf(sp)} <small>({sp.label})</small>
-          </div>
-          <label>
-            Display name
-            <NameEditor sp={sp} api={common.api} onError={common.onError} onDone={() => {}} autoFocus />
-          </label>
-          <small>Last spoke {last}</small>
-          <div className="tl-row">
-            <button onClick={() => (onTogglePin(), closeMenu())}>Expand and pin</button>
-            <button onClick={() => setMenu({ anchor: menu.anchor, mode: 'merge' })}>Merge…</button>
-          </div>
-        </div>
+        <ColumnMenu
+          col={col}
+          sp={sp}
+          api={common.api}
+          onError={common.onError}
+          last={last}
+          onTogglePin={onTogglePin}
+          onMerge={() => setMenu({ anchor: menu.anchor, mode: 'merge' })}
+          onDone={closeMenu}
+        />
       ) : (
         <MergeForm {...common} onDone={closeMenu} />
       )}
     </Popover>
   )
 
-  if (!col.wide)
-    return (
-      <div
-        className="tl-hcell tl-collapsed"
-        style={style}
-        data-testid="column-header"
-        data-speaker={sp.id}
-        onClick={onTogglePin}
-        title={`${nameOf(sp)} (${sp.label}). Last spoke ${last}. Click to expand and pin.`}
-      >
-        <span className="tl-vname">{shortName(sp)}</span>
-        <button
-          className="tl-more"
-          aria-label={`Rename or merge ${nameOf(sp)}`}
-          title="Rename or merge"
-          onClick={(e) => {
-            e.stopPropagation()
-            setMenu({ anchor: e.currentTarget, mode: 'menu' })
-          }}
-        >
-          ⋯
-        </button>
-        {popover}
-      </div>
-    )
-
   return (
-    <div className={`tl-hcell tl-wide ${col.active ? 'tl-active' : ''}`} style={style} data-testid="column-header" data-speaker={sp.id}>
-      {editing ? (
-        <NameEditor sp={sp} api={common.api} onError={common.onError} onDone={() => setEditing(false)} autoFocus />
+    <div
+      ref={headerRef}
+      className={col.wide ? `tl-hcell tl-wide ${col.active ? 'tl-active' : ''}` : 'tl-hcell tl-collapsed'}
+      style={style}
+      data-testid="column-header"
+      data-speaker={sp.id}
+      onClick={col.wide ? undefined : onTogglePin}
+      title={col.wide ? undefined : `${nameOf(sp)} (${sp.label}). Last spoke ${last}. Click to expand and pin.`}
+    >
+      {col.wide ? (
+        <Fragment key="wide">
+          {editing ? (
+            <NameEditor sp={sp} api={common.api} onError={common.onError} onDone={() => setEditing(false)} autoFocus />
+          ) : (
+            <button className="tl-name" onClick={() => setEditing(true)} title="Click to set the Display name">
+              {nameOf(sp)}
+            </button>
+          )}
+          <small className="tl-sub">
+            {sp.displayName ? <span className="tl-label">{sp.label}</span> : null}
+            {col.pinned ? 'pinned' : col.active ? 'active' : 'idle'} · last {last}
+          </small>
+          <div className="tl-hbuttons">
+            <button onClick={onTogglePin} title={action.title}>
+              {action.label}
+            </button>
+            <button onClick={(e) => setMenu({ anchor: e.currentTarget, mode: 'merge' })} title="Merge this Speaker into another Speaker">
+              Merge…
+            </button>
+          </div>
+        </Fragment>
       ) : (
-        <button className="tl-name" onClick={() => setEditing(true)} title="Click to set the Display name">
-          {nameOf(sp)}
-        </button>
+        <Fragment key="collapsed">
+          <button
+            type="button"
+            className="tl-expand-btn"
+            aria-label={`Expand and pin ${nameOf(sp)}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onTogglePin()
+            }}
+          >
+            <span className="tl-vname">{shortName(sp)}</span>
+          </button>
+          <button
+            type="button"
+            className="tl-more"
+            aria-label={`Rename or merge ${nameOf(sp)}`}
+            title="Rename or merge"
+            onClick={(e) => {
+              e.stopPropagation()
+              setMenu({ anchor: e.currentTarget, mode: 'menu' })
+            }}
+          >
+            ⋯
+          </button>
+        </Fragment>
       )}
-      <small className="tl-sub">
-        {sp.displayName ? <span className="tl-label">{sp.label}</span> : null}
-        {col.pinned ? 'pinned' : col.active ? 'active' : 'idle'} · last {last}
-      </small>
-      <div className="tl-hbuttons">
-        <button onClick={onTogglePin} title={col.pinned ? 'Unpin: collapse the Column when the Speaker is idle' : 'Collapse the Column'}>
-          {col.pinned ? 'Unpin' : 'Collapse'}
-        </button>
-        <button onClick={(e) => setMenu({ anchor: e.currentTarget, mode: 'merge' })} title="Merge this Speaker into another Speaker">
-          Merge…
-        </button>
-      </div>
       {popover}
     </div>
   )

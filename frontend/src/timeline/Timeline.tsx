@@ -1,14 +1,14 @@
 // The Timeline: one Column per Speaker, grouped by Source, time on the vertical axis
 // (linear, with Silence folds), the Live edge at the bottom, and the Overview on the right.
-import { type CSSProperties, Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Api } from '../api'
 import { COLLAPSED_PX, type ColumnInput, layoutColumns, type PinState, togglePin } from './columns'
 import { ColumnHeader, type HeaderColumn, hueStyle } from './ColumnHeader'
-import { buildModel, formatDuration, formatTime, liveEdge, nameOf } from './model'
+import { buildModel, formatDuration, formatTime, liveEdge, nameOf, sourceMode } from './model'
 import { Overview } from './Overview'
 import { segmentBoxHeight } from './segmentBox'
 import { type AppState, type Merge, type Segment, type Speaker, warningHint, warningLabel } from './state'
-import { buildTimeScale } from './timeScale'
+import { buildTimeScale, type Fold, type TimeScale } from './timeScale'
 import './timeline.css'
 
 const HEAD = 92 // header height in px (source group title + Column headers)
@@ -17,10 +17,85 @@ const TAIL = 150 // space below the Live edge, for the Partial text
 const SCALES = [4, 8, 12, 18, 26, 36] // px per second
 const DEFAULT_SCALE = 3
 const FINALIZING_S = 3
-const MERGE_FADE_S = 6
+export const MERGE_FADE_S = 6
 const OVERSCAN_PX = 900
 const FOLLOW_GAP_PX = 40 // the user left the Live edge when the gap is larger
 const PARTIAL_MIN_W = 240
+const SEGMENT_TAIL_PAD_PX = 200
+
+export const DISMISSED_STORAGE_KEY = 'rabblefish.dismissedMerges'
+export const MAX_DISMISSED_SESSIONS = 50
+
+/**
+ * Exact `[lo, hi)` slice of a Speaker's sorted Segments that may intersect `[yMin, yMax]`,
+ * computed in O(log N) using the running maximum end time `prefixMaxEnd`.
+ */
+export function visibleSegmentRange(
+  segs: readonly Segment[],
+  prefixMaxEnd: readonly number[],
+  scale: TimeScale,
+  yMin: number,
+  yMax: number,
+): [number, number] {
+  const n = segs.length
+  if (n === 0) return [0, 0]
+  let lo = 0
+  let hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (scale.y(prefixMaxEnd[mid]) + SEGMENT_TAIL_PAD_PX < yMin) lo = mid + 1
+    else hi = mid
+  }
+  const startIdx = lo
+  hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (scale.y(segs[mid].start) <= yMax) lo = mid + 1
+    else hi = mid
+  }
+  return [startIdx, lo]
+}
+
+/**
+ * Gutter tick timestamps in the visible window (with margin), jumping directly past any
+ * silence folds so a long visible fold never iterates across folded time.
+ */
+export function visibleTicks(folds: readonly Fold[], viewFrom: number, viewTo: number, minor: number, now: number): number[] {
+  const out: number[] = []
+  if (!(minor > 0) || !Number.isFinite(minor) || !Number.isFinite(now)) return out
+  const startK = Math.max(0, Math.floor(viewFrom / minor) - 10)
+  const startT = startK * minor
+  const endT = Math.min(now, viewTo + 10 * minor)
+  if (!Number.isFinite(startT) || !Number.isFinite(endT) || startT > endT) return out
+  let lo = 0
+  let hi = folds.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (folds[mid].end <= startT) lo = mid + 1
+    else hi = mid
+  }
+  let fi = lo
+  for (let k = startK; ; ) {
+    const t = k * minor
+    if (t > endT) break
+    while (fi < folds.length && folds[fi].end <= t) fi++
+    if (fi < folds.length && t > folds[fi].start) {
+      let nextK = Math.ceil(folds[fi].end / minor)
+      if ((nextK - 1) * minor >= folds[fi].end) nextK--
+      else if (nextK * minor < folds[fi].end) nextK++
+      if (nextK <= k) nextK = k + 1
+      fi++
+      if (nextK === k || nextK * minor <= t) break
+      k = nextK
+      continue
+    }
+    out.push(t)
+    const nextK = k + 1
+    if (nextK === k || nextK * minor <= t) break
+    k = nextK
+  }
+  return out
+}
 
 interface Col extends HeaderColumn {
   key: string
@@ -38,7 +113,17 @@ interface Group {
   cols: Col[]
 }
 
-export function Timeline({ state, clientNow, api, onError }: { state: AppState; clientNow: number; api: Api; onError: (e: unknown) => void }) {
+export const Timeline = memo(function Timeline({
+  state,
+  clientNow,
+  api,
+  onError,
+}: {
+  state: AppState
+  clientNow: number
+  api: Api
+  onError: (e: unknown) => void
+}) {
   const model = useMemo(() => buildModel(state), [state])
   const now = liveEdge(state, clientNow)
   const running = state.session.state === 'started'
@@ -118,20 +203,25 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
   }, [model, state.partials, state.merges, state.speakers, pins, clientNow, now, width])
 
   // --- scrolling and follow mode ---------------------------------------------------
-  const programmaticScroll = (top: number) => {
+  const programmaticScroll = useCallback((top: number) => {
     const el = scrollRef.current
     if (!el) return
     el.scrollTop = top
     expectedTop.current = el.scrollTop
-  }
+  }, [])
   const measure = useCallback(() => {
     const el = scrollRef.current
-    if (el) setPort({ top: el.scrollTop, height: el.clientHeight, width: el.clientWidth })
+    if (!el) return
+    const top = el.scrollTop
+    const height = el.clientHeight
+    const w = el.clientWidth
+    setPort((prev) => (prev.top === top && prev.height === height && prev.width === w ? prev : { top, height, width: w }))
   }, [])
 
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) return
+    measure()
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
@@ -142,9 +232,12 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
     if (!el) return
     if (pendingCenter.current !== null && !follow) programmaticScroll(scale.y(pendingCenter.current) - (el.clientHeight - HEAD) / 2)
     pendingCenter.current = null
-    if (follow && Math.abs(el.scrollTop - (el.scrollHeight - el.clientHeight)) > 1) programmaticScroll(el.scrollHeight - el.clientHeight)
-    if (el.scrollTop !== port.top || el.clientHeight !== port.height || el.clientWidth !== port.width) measure()
-  })
+    if (follow) {
+      const target = el.scrollHeight - el.clientHeight
+      if (Math.abs(el.scrollTop - target) > 1) programmaticScroll(target)
+    }
+    measure()
+  }, [bodyHeight, follow, scale, programmaticScroll, measure])
 
   const onScroll = () => {
     const el = scrollRef.current!
@@ -161,13 +254,16 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
     expectedTop.current = null
     if (follow) setFollow(false)
   }
-  const scrollToTime = (t: number) => {
-    const el = scrollRef.current
-    if (!el) return
-    programmaticScroll(scale.y(t) - (el.clientHeight - HEAD) / 2)
-    setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_GAP_PX)
-    measure()
-  }
+  const scrollToTime = useCallback(
+    (t: number) => {
+      const el = scrollRef.current
+      if (!el) return
+      programmaticScroll(scale.y(t) - (el.clientHeight - HEAD) / 2)
+      setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_GAP_PX)
+      measure()
+    },
+    [scale, programmaticScroll, measure],
+  )
   const jumpToLive = () => {
     setFollow(true)
     const el = scrollRef.current
@@ -186,18 +282,27 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
   const viewTo = scale.time(port.top + port.height - HEAD)
   const yMin = port.top - OVERSCAN_PX
   const yMax = port.top + port.height + OVERSCAN_PX
-  const visible = (s: { start: number; end: number }) => scale.y(s.end) + 200 >= yMin && scale.y(s.start) <= yMax
+  const visible = (s: { start: number; end: number }) => scale.y(s.end) + SEGMENT_TAIL_PAD_PX >= yMin && scale.y(s.start) <= yMax
 
   // --- gutter ticks -------------------------------------------------------------------
   const [minor, major] = px >= 18 ? [10, 30] : px >= 8 ? [30, 60] : [60, 300]
-  const ticks: number[] = []
-  for (let t = Math.max(0, Math.floor(viewFrom / minor) * minor - 10 * minor); t <= Math.min(now, viewTo + 10 * minor); t += minor) {
-    if (!scale.folds.some((f) => t > f.start && t < f.end)) ticks.push(t)
-  }
+  const ticks = useMemo(() => visibleTicks(scale.folds, viewFrom, viewTo, minor, now), [scale.folds, viewFrom, viewTo, minor, now])
 
   const finalizingFrom = Math.min(now - FINALIZING_S, ...Object.values(state.partials).map((p) => p.since))
-  const columnSpeakers = cols.filter((c) => c.kind === 'speaker')
-  const sourceMode = (key: string) => state.sources.find((s) => s.key === key)?.mode
+  const columnSpeakers = useMemo(() => cols.filter((c) => c.kind === 'speaker'), [cols])
+  const overviewSpeakers = useMemo(() => columnSpeakers.map((c) => c.sp), [columnSpeakers])
+  const overviewWide = useMemo(() => new Set(columnSpeakers.filter((c) => c.wide).map((c) => c.sp.id)), [columnSpeakers])
+  const overviewView = useMemo(() => ({ from: viewFrom, to: viewTo }), [viewFrom, viewTo])
+
+  const mergeStats = useMemo(() => {
+    const counts = new Map<string, number>()
+    const firstStart = new Map<string, number>()
+    for (const s of model.segments) {
+      counts.set(s.speakerId, (counts.get(s.speakerId) ?? 0) + 1)
+      if (!firstStart.has(s.speakerId)) firstStart.set(s.speakerId, s.start)
+    }
+    return { counts, firstStart }
+  }, [model.segments])
 
   const merges = state.merges.filter((m) => !dismissed.has(mergeKey(m)))
   const empty = groups.length === 0
@@ -228,7 +333,10 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
           ref={scrollRef}
           onScroll={onScroll}
           onWheel={(e) => e.deltaY < 0 && userIntent()}
-          onKeyDown={(e) => ['ArrowUp', 'PageUp', 'Home'].includes(e.key) && userIntent()}
+          onKeyDown={(e) => {
+            if (e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return
+            if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) userIntent()
+          }}
           tabIndex={0}
           data-testid="timeline"
         >
@@ -310,18 +418,35 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
             </div>
 
             <div className="tl-cols" style={{ left: GUTTER }}>
-              {cols.map((c) => (
-                <div
-                  key={c.key}
-                  className={`tl-col ${c.wide ? 'tl-wide' : 'tl-collapsed'} tl-col-${c.kind}`}
-                  style={{ ...hueStyle(c.sp), left: c.x, width: c.w }}
-                  data-testid="column"
-                  data-speaker={c.sp.id}
-                  data-wide={c.wide}
-                  onClick={c.kind === 'speaker' && !c.wide ? () => setPins((p) => togglePin(p, { id: c.sp.id, wide: c.wide, pinned: c.pinned, active: c.active })) : undefined}
-                  title={c.kind === 'speaker' && !c.wide ? `${nameOf(c.sp)}: click to expand and pin` : undefined}
-                />
-              ))}
+              {cols.map((c) => {
+                const expandable = c.kind === 'speaker' && !c.wide
+                const expand = () => setPins((p) => togglePin(p, { id: c.sp.id, wide: c.wide, pinned: c.pinned, active: c.active }))
+                return (
+                  <div
+                    key={c.key}
+                    className={`tl-col ${c.wide ? 'tl-wide' : 'tl-collapsed'} tl-col-${c.kind}`}
+                    style={{ ...hueStyle(c.sp), left: c.x, width: c.w }}
+                    data-testid="column"
+                    data-speaker={c.sp.id}
+                    data-wide={c.wide}
+                    role={expandable ? 'button' : undefined}
+                    tabIndex={expandable ? 0 : undefined}
+                    aria-label={expandable ? `Expand and pin ${nameOf(c.sp)}` : undefined}
+                    onClick={expandable ? expand : undefined}
+                    onKeyDown={
+                      expandable
+                        ? (e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              expand()
+                            }
+                          }
+                        : undefined
+                    }
+                    title={expandable ? `${nameOf(c.sp)}: click to expand and pin` : undefined}
+                  />
+                )
+              })}
 
               {scale.folds.map((f) => (
                 <div key={f.start} className="tl-fold" style={{ top: f.y, height: scale.y(f.end) - f.y }} data-testid="silence-fold">
@@ -339,38 +464,51 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
                 />
               ))}
 
-              {columnSpeakers.map((c) =>
-                (model.bySpeaker.get(c.sp.id) ?? []).map((s, i, list) =>
-                  !visible(s) ? null : c.wide ? (
-                    <SegmentBox
-                      key={s.id}
-                      seg={s}
-                      x={c.x}
-                      w={c.w}
-                      top={scale.y(s.start)}
-                      height={scale.y(s.end) - scale.y(s.start)}
-                      room={
-                        i + 1 < list.length
-                          ? scale.y(list[i + 1].start) - scale.y(s.start) - 2
-                          : state.partials[c.sourceKey] // do not run under the Partial text
-                            ? scale.y(now) + 4 - scale.y(s.start)
-                            : Infinity
-                      }
-                      hue={hueStyle(c.sp)}
-                      overlap={model.overlaps.ids.has(s.id)}
-                      switchFrom={model.switches.has(s.id) ? previousLang(model.bySpeaker.get(c.sp.id)!, s) : null}
-                      translation={showTranslation ? state.translations[s.id] : undefined}
-                      mergedFrom={s.speakerId !== c.sp.id ? state.speakers[s.speakerId] : undefined}
-                    />
-                  ) : (
-                    <div
-                      key={s.id}
-                      className="tl-mark"
-                      style={{ ...hueStyle(c.sp), left: c.x + 9, width: c.w - 18, top: scale.y(s.start), height: Math.max(3, scale.y(s.end) - scale.y(s.start)) }}
-                    />
-                  ),
-                ),
-              )}
+              {columnSpeakers.map((c) => {
+                const list = model.bySpeaker.get(c.sp.id)
+                if (!list || list.length === 0) return null
+                const maxEnds = model.prefixMaxEnd.get(c.sp.id)!
+                const [lo, hi] = visibleSegmentRange(list, maxEnds, scale, yMin, yMax)
+                const items = []
+                for (let i = lo; i < hi; i++) {
+                  const s = list[i]
+                  if (scale.y(s.end) + SEGMENT_TAIL_PAD_PX < yMin) continue
+                  if (c.wide) {
+                    const top = scale.y(s.start)
+                    items.push(
+                      <SegmentBox
+                        key={s.id}
+                        seg={s}
+                        x={c.x}
+                        w={c.w}
+                        top={top}
+                        height={scale.y(s.end) - top}
+                        room={
+                          i + 1 < list.length
+                            ? scale.y(list[i + 1].start) - top - 2
+                            : state.partials[c.sourceKey] // do not run under the Partial text
+                              ? scale.y(now) + 4 - top
+                              : Infinity
+                        }
+                        hue={hueStyle(c.sp)}
+                        overlap={model.overlaps.ids.has(s.id)}
+                        switchFrom={model.switchFrom.get(s.id) ?? null}
+                        translation={showTranslation ? state.translations[s.id] : undefined}
+                        mergedFrom={s.speakerId !== c.sp.id ? state.speakers[s.speakerId] : undefined}
+                      />,
+                    )
+                  } else {
+                    items.push(
+                      <div
+                        key={s.id}
+                        className="tl-mark"
+                        style={{ ...hueStyle(c.sp), left: c.x + 9, width: c.w - 18, top: scale.y(s.start), height: Math.max(3, scale.y(s.end) - scale.y(s.start)) }}
+                      />,
+                    )
+                  }
+                }
+                return items
+              })}
 
               {running && (
                 <>
@@ -390,7 +528,7 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
                 const w = Math.min(width, Math.max(g.w - 6, PARTIAL_MIN_W))
                 const x = Math.max(0, Math.min(g.x + 3, width - w))
                 const from = scale.y(p.since)
-                const diarized = sourceMode(g.key) !== 'single'
+                const diarized = sourceMode(state, g.key) !== 'single'
                 return (
                   <Fragment key={g.key}>
                     <div className="tl-partial-span" style={{ left: g.x + 1, top: from, height: Math.max(4, scale.y(now) - from) }} />
@@ -430,8 +568,9 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
                 key={mergeKey(m)}
                 merge={m}
                 state={state}
-                count={model.segments.filter((s) => s.speakerId === m.from).length}
-                onShow={(t) => scrollToTime(t)}
+                count={mergeStats.counts.get(m.from) ?? 0}
+                firstStart={mergeStats.firstStart.get(m.from)}
+                onShow={scrollToTime}
                 onDismiss={() => dismiss(mergeKey(m))}
               />
             ))}
@@ -445,24 +584,18 @@ export function Timeline({ state, clientNow, api, onError }: { state: AppState; 
         )}
       </div>
       <Overview
-        speakers={columnSpeakers.map((c) => c.sp)}
+        speakers={overviewSpeakers}
         bySpeaker={model.bySpeaker}
-        wide={new Set(columnSpeakers.filter((c) => c.wide).map((c) => c.sp.id))}
+        wide={overviewWide}
         end={now}
-        view={{ from: viewFrom, to: viewTo }}
+        view={overviewView}
         following={follow}
         headHeight={HEAD}
         onSeek={scrollToTime}
       />
     </div>
   )
-}
-
-function previousLang(segs: Segment[], s: Segment): string | null {
-  const i = segs.indexOf(s)
-  for (let j = i - 1; j >= 0; j--) if (segs[j].lang) return segs[j].lang
-  return null
-}
+})
 
 function SegmentBox({
   seg,
@@ -524,14 +657,27 @@ function mergeKey(m: Merge) {
   return `${m.from}>${m.into}`
 }
 
-function MergeNotice({ merge, state, count, onShow, onDismiss }: { merge: Merge; state: AppState; count: number; onShow: (t: number) => void; onDismiss: () => void }) {
+function MergeNotice({
+  merge,
+  state,
+  count,
+  firstStart,
+  onShow,
+  onDismiss,
+}: {
+  merge: Merge
+  state: AppState
+  count: number
+  firstStart: number | undefined
+  onShow: (t: number) => void
+  onDismiss: () => void
+}) {
   const from = nameOf(state.speakers[merge.from])
   const into = nameOf(state.speakers[merge.into])
-  const first = state.segmentOrder.map((id) => state.segments[id]).find((s) => s.speakerId === merge.from)
   return (
     <div className="tl-notice" role="status" data-testid="merge-notice">
       <b>Merge:</b> {from} joined {into}. {count === 1 ? 'Its Segment is' : `Its ${count} Segments are`} now in the Column of {into}, and the Column of {from} closed.
-      {first && <button onClick={() => onShow(first.start)}>Show {formatTime(first.start)}</button>}
+      {firstStart !== undefined && <button onClick={() => onShow(firstStart)}>Show {formatTime(firstStart)}</button>}
       <button onClick={onDismiss} aria-label="Dismiss">
         Dismiss
       </button>
@@ -539,21 +685,93 @@ function MergeNotice({ merge, state, count, onShow, onDismiss }: { merge: Merge;
   )
 }
 
-/** Dismissed Merge notices, kept per Session in localStorage so that a reload does not show them again. */
-function useDismissedMerges(startedAt: number | null): [Set<string>, (key: string) => void] {
-  const storageKey = `rabblefish.dismissedMerges.${startedAt ?? 'none'}`
-  const [version, setVersion] = useState(0)
-  const set = useMemo(() => {
-    void version // read again after each dismiss
-    try {
-      return new Set<string>(JSON.parse(localStorage.getItem(storageKey) ?? '[]'))
-    } catch {
-      return new Set<string>()
-    }
-  }, [storageKey, version])
-  const dismiss = (key: string) => {
-    localStorage.setItem(storageKey, JSON.stringify([...set, key]))
-    setVersion((n) => n + 1)
+type StorageLike = Pick<Storage, 'getItem' | 'setItem'>
+
+function defaultStorage(): StorageLike | undefined {
+  try {
+    return typeof localStorage === 'undefined' ? undefined : localStorage
+  } catch {
+    return undefined
   }
+}
+
+function sessionStorageKey(startedAt: number | null): string {
+  return String(startedAt ?? 'none')
+}
+
+function readAllDismissed(storage: StorageLike | undefined): Record<string, string[]> {
+  if (!storage) return {}
+  try {
+    const raw = JSON.parse(storage.getItem(DISMISSED_STORAGE_KEY) ?? '{}')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out: Record<string, string[]> = {}
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (Array.isArray(v)) out[k] = v.filter((x): x is string => typeof x === 'string')
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function readDismissedMerges(startedAt: number | null, storage: StorageLike | undefined = defaultStorage()): Set<string> {
+  const id = sessionStorageKey(startedAt)
+  const fromMap = readAllDismissed(storage)[id] ?? []
+  let legacy: string[] = []
+  if (storage) {
+    try {
+      const raw = JSON.parse(storage.getItem(`${DISMISSED_STORAGE_KEY}.${id}`) ?? '[]')
+      if (Array.isArray(raw)) legacy = raw.filter((x): x is string => typeof x === 'string')
+    } catch {
+      // Ignore corrupt or blocked storage.
+    }
+  }
+  return new Set<string>([...legacy, ...fromMap])
+}
+
+export function saveDismissedMerge(
+  startedAt: number | null,
+  key: string,
+  storage: StorageLike | undefined = defaultStorage(),
+  maxSessions: number = MAX_DISMISSED_SESSIONS,
+): void {
+  if (!storage) return
+  const id = sessionStorageKey(startedAt)
+  const map = readAllDismissed(storage)
+  const existing = new Set<string>(map[id] ?? [])
+  existing.add(key)
+  // Move this Session to the end so eviction drops the oldest Sessions first.
+  delete map[id]
+  map[id] = [...existing]
+  const keys = Object.keys(map)
+  while (keys.length > maxSessions) {
+    const oldest = keys.shift()!
+    delete map[oldest]
+  }
+  try {
+    storage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Storage quota exceeded or disabled: keep working in memory.
+  }
+}
+
+/** Dismissed Merge notices, kept per Session in bounded localStorage (and in memory if storage fails). */
+function useDismissedMerges(startedAt: number | null): [Set<string>, (key: string) => void] {
+  const [set, setDismissed] = useState<Set<string>>(() => readDismissedMerges(startedAt))
+  useEffect(() => {
+    setDismissed(readDismissedMerges(startedAt))
+  }, [startedAt])
+  const dismiss = useCallback(
+    (key: string) => {
+      setDismissed((prev) => {
+        if (prev.has(key)) return prev
+        const next = new Set(prev)
+        next.add(key)
+        return next
+      })
+      saveDismissedMerge(startedAt, key)
+    },
+    [startedAt],
+  )
   return [set, dismiss]
 }
