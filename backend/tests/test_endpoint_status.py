@@ -220,3 +220,60 @@ def test_endpoint_loop_rechecks_when_missing_capabilities_or_after_stop(monkeypa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_separate_openai_chat_translation_server_is_detected(fake_nemo):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    nemo = fake_nemo(capabilities=("transcription", "diarization"))
+
+    class ChatModelsHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"data": [{"id": "hy-mt3-1.8b.q8_0.gguf"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ChatModelsHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    chat_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        s_auto = check_endpoint(http(nemo.url), chat_url, translation_api="auto")
+        assert s_auto["state"] == "ready"
+        assert "translation" in s_auto["capabilities"]
+        assert s_auto["missing"] == []
+
+        s_openai = check_endpoint(http(nemo.url), chat_url, translation_api="openai")
+        assert s_openai["state"] == "ready" and s_openai["missing"] == []
+
+        # Explicit translation_api="nemo" requires capability="translation".
+        s_nemo = check_endpoint(http(nemo.url), chat_url, translation_api="nemo")
+        assert s_nemo["state"] == "ready" and s_nemo["missing"] == ["translation"]
+
+        # Same NeMo server without NMT still reports missing translation under "auto".
+        s_same = check_endpoint(http(nemo.url), http(nemo.url), translation_api="auto")
+        assert s_same["state"] == "ready" and s_same["missing"] == ["translation"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_config_exposes_translation_settings(monkeypatch):
+    monkeypatch.setenv("RABBLEFISH_TRANSLATION_API", "openai")
+    monkeypatch.setenv("RABBLEFISH_TRANSLATION_MODEL", "hy-mt3")
+    monkeypatch.setenv("RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS", "4")
+    monkeypatch.setenv("RABBLEFISH_TRANSLATION_GLOSSARY", "PipeWire, Sortformer")
+    app = create_app(fake_watcher([]), settings=load_settings())
+    with TestClient(app) as c:
+        cfg = c.get("/api/config").json()
+        assert cfg["translation_api"] == "openai"
+        assert cfg["translation_model"] == "hy-mt3"
+        assert cfg["translation_context_segments"] == 4
+        assert cfg["translation_glossary"] == ["PipeWire", "Sortformer"]

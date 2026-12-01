@@ -346,7 +346,9 @@ def create_app(
     store = hub.store
     endpoint = NemoEndpoint(asr_endpoint_url or settings.asr_endpoint_url)
     translation_endpoint = TranslationEndpoint(
-        translation_endpoint_url or settings.translation_endpoint_url or endpoint.http_url
+        translation_endpoint_url or settings.translation_endpoint_url or endpoint.http_url,
+        api=settings.translation_api,
+        model=settings.translation_model,
     )
     hub.endpoint_status = initial_status(endpoint.http_url, translation_endpoint.url)
     recheck = asyncio.Event()
@@ -358,7 +360,13 @@ def create_app(
         return detectors[0]
 
     async def check() -> dict:
-        return await asyncio.to_thread(check_endpoint, endpoint.http_url, translation_endpoint.url)
+        return await asyncio.to_thread(
+            check_endpoint,
+            endpoint.http_url,
+            translation_endpoint.url,
+            translation_api=settings.translation_api,
+            translation_model=settings.translation_model,
+        )
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -396,6 +404,10 @@ def create_app(
             "detect_languages": list(settings.detect_languages),
             "asr_endpoint_url": endpoint.url,
             "translation_endpoint_url": translation_endpoint.url,
+            "translation_api": settings.translation_api,
+            "translation_model": settings.translation_model,
+            "translation_context_segments": settings.translation_context_segments,
+            "translation_glossary": list(settings.translation_glossary),
             "endpoint_status": hub.endpoint_status,
         }
 
@@ -453,7 +465,13 @@ def create_app(
                 capture_factory,
                 detect,
                 resolve_source=hub.registry.get,
-                translator=lambda publish: Translator(translation_endpoint, target, publish),
+                translator=lambda publish: Translator(
+                    translation_endpoint,
+                    target,
+                    publish,
+                    context_segments=settings.translation_context_segments,
+                    glossary=settings.translation_glossary,
+                ),
                 audio_dir=session_log.dir if start.save_audio else None,
                 started_at=started_at,
                 silence=(settings.silent_after_s, settings.silence_dbfs),

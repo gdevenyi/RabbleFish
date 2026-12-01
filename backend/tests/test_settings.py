@@ -26,6 +26,10 @@ def test_defaults_with_no_file(env, tmp_path):
     assert s.asr_endpoint_url == "ws://127.0.0.1:8080"
     assert s.translation_endpoint_url is None
     assert s.translation_url == "http://127.0.0.1:8080"
+    assert s.translation_api == "auto"
+    assert s.translation_model is None
+    assert s.translation_context_segments == 3
+    assert s.translation_glossary == ()
     assert s.detect_languages == ("en", "fr")
     assert s.default_target_language == "en"
     assert s.data_dir == tmp_path / "data" / "rabblefish"
@@ -41,6 +45,10 @@ def test_file_values(env, tmp_path):
         """
 asr_endpoint_url = "wss://gpu.lan:8443/"
 translation_endpoint_url = "http://other:9000"
+translation_api = "openai"
+translation_model = "hy-mt3-1.8b"
+translation_context_segments = 5
+translation_glossary = ["PipeWire", "Sortformer", "PipeWire"]
 detect_languages = ["EN", "de", "fr"]
 default_target_language = "es-es"
 data_dir = "~/rabblefish-data"
@@ -53,6 +61,10 @@ silence_dbfs = -50.5
     s = load_settings(env)
     assert s.asr_endpoint_url == "wss://gpu.lan:8443"
     assert s.translation_url == "http://other:9000"
+    assert s.translation_api == "openai"
+    assert s.translation_model == "hy-mt3-1.8b"
+    assert s.translation_context_segments == 5
+    assert s.translation_glossary == ("PipeWire", "Sortformer")
     assert s.detect_languages == ("en", "de", "fr")
     assert s.default_target_language == "es-ES"
     assert s.data_dir == Path("~/rabblefish-data").expanduser()
@@ -78,11 +90,19 @@ def test_environment_overrides_the_file(env, tmp_path):
         "RABBLEFISH_SILENT_AFTER_S": "2.5",
         "RABBLEFISH_SILENCE_DBFS": "-40",
         "RABBLEFISH_TRANSLATION_ENDPOINT_URL": "",  # empty: not set
+        "RABBLEFISH_TRANSLATION_API": "openai",
+        "RABBLEFISH_TRANSLATION_MODEL": "translategemma-4b",
+        "RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS": "2",
+        "RABBLEFISH_TRANSLATION_GLOSSARY": "PipeWire, Sortformer",
     }
     s = load_settings(env)
     assert s.port == 9001 and s.source("port") == "env RABBLEFISH_PORT"
     assert s.asr_endpoint_url == "ws://env:2"
     assert s.translation_url == "http://env:2"
+    assert s.translation_api == "openai"
+    assert s.translation_model == "translategemma-4b"
+    assert s.translation_context_segments == 2
+    assert s.translation_glossary == ("PipeWire", "Sortformer")
     assert s.detect_languages == ("en", "de")
     assert s.data_dir == tmp_path / "env-data"
     assert s.default_target_language == "fr" and s.host == "::1"
@@ -127,6 +147,13 @@ def test_unknown_key(env):
         ('translation_endpoint_url = "http://[::1"', "not a valid URL"),
         ('translation_endpoint_url = "http://bad host:8080"', "include a host"),
         ('translation_endpoint_url = "http://host:0"', "invalid port"),
+        ('translation_api = "grpc"', "translation_api must be one of"),
+        ('translation_model = ""', "non-empty string"),
+        ("translation_context_segments = -1", "from 0 to 10"),
+        ("translation_context_segments = 11", "from 0 to 10"),
+        ("translation_context_segments = true", "from 0 to 10"),
+        ('translation_glossary = "PipeWire"', "list of terms"),
+        ("translation_glossary = [123]", "list of terms"),
         ('detect_languages = "en,fr"', "must be a list of language codes"),
         ("detect_languages = []", "at least one language code"),
         ('detect_languages = ["en", "es-ES"]', "unsupported ISO 639-1"),
@@ -151,6 +178,12 @@ def test_bad_values_in_the_file(env, line, message):
         ("RABBLEFISH_PORT", "eighty", "environment RABBLEFISH_PORT: port has a bad value"),
         ("RABBLEFISH_SILENCE_DBFS", "loud", "environment RABBLEFISH_SILENCE_DBFS"),
         ("RABBLEFISH_ASR_ENDPOINT_URL", "http://x:1", "environment RABBLEFISH_ASR_ENDPOINT_URL"),
+        ("RABBLEFISH_TRANSLATION_API", "grpc", "environment RABBLEFISH_TRANSLATION_API"),
+        (
+            "RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS",
+            "many",
+            "environment RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS",
+        ),
     ],
 )
 def test_bad_environment_values(env, name, value, message):
@@ -167,7 +200,9 @@ def test_effective_lists_every_key_with_its_source(env):
         "http://127.0.0.1:8080",
         "derived from asr_endpoint_url",
     )
-    assert "sources" not in rows and len(rows) == 9
+    assert rows["translation_api"] == ("auto", "default")
+    assert rows["translation_context_segments"] == (3, "default")
+    assert "sources" not in rows and len(rows) == 13
 
 
 def test_static_dir_override_and_checkout(tmp_path):

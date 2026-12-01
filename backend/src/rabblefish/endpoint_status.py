@@ -24,6 +24,8 @@ import time
 import urllib.error
 import urllib.request
 
+from rabblefish.translation import find_chat_model
+
 CAPABILITIES = ("transcription", "diarization", "translation")
 CHECK_TIMEOUT_S = 3.0
 RECHECK_S = 30.0
@@ -51,15 +53,33 @@ def _get_json(url: str) -> dict:
     return data
 
 
-def _capabilities(base_url: str) -> set[str]:
+def _models_list(base_url: str) -> list:
     models = _get_json(base_url + "/v1/models").get("data")
     if models is None:
-        return set()
+        return []
     if not isinstance(models, list):
         raise ValueError(f"{base_url}/v1/models: unexpected models list")
+    return models
+
+
+def _capabilities(base_url: str) -> set[str]:
+    models = _models_list(base_url)
     return {
         cap for m in models if isinstance(m, dict) and isinstance((cap := m.get("capability")), str)
     }
+
+
+def _translation_ready(
+    base_url: str, translation_api: str = "auto", translation_model: str | None = None
+) -> bool:
+    models = _models_list(base_url)
+    has_nemo = any(isinstance(m, dict) and m.get("capability") == "translation" for m in models)
+    chat_model = find_chat_model(models)
+    if translation_api == "nemo":
+        return has_nemo
+    if translation_api == "openai":
+        return bool(translation_model or chat_model)
+    return has_nemo or bool(chat_model)
 
 
 def initial_status(asr_http_url: str, translation_url: str) -> dict:
@@ -75,7 +95,13 @@ def initial_status(asr_http_url: str, translation_url: str) -> dict:
     }
 
 
-def check_endpoint(asr_http_url: str, translation_url: str) -> dict:
+def check_endpoint(
+    asr_http_url: str,
+    translation_url: str,
+    *,
+    translation_api: str = "auto",
+    translation_model: str | None = None,
+) -> dict:
     """Check the endpoint (blocking; run it in a thread). It never raises."""
     status = initial_status(asr_http_url, translation_url)
     status["checked_at"] = time.time()
@@ -88,11 +114,12 @@ def check_endpoint(asr_http_url: str, translation_url: str) -> dict:
     except ValueError as e:
         return {**status, "state": "not_ready", "message": str(e)}
     message = None
-    if translation_url.rstrip("/") != asr_http_url.rstrip("/"):
+    if translation_url.rstrip("/") != asr_http_url.rstrip("/") or translation_api == "openai":
         # The app translates only through translation_url.
         found.discard("translation")
         try:
-            found |= _capabilities(translation_url) & {"translation"}
+            if _translation_ready(translation_url, translation_api, translation_model):
+                found.add("translation")
         except (_Unreachable, ValueError) as e:
             message = f"translation endpoint: {e}"
     capabilities = [c for c in CAPABILITIES if c in found]

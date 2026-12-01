@@ -264,3 +264,216 @@ def test_translator_recheck_cooldown_avoids_check_storm():
     # Only the initial check ran; the 10 segments during cooldown did not hammer /v1/models.
     assert checks == 1
     assert len(events) == 1 and events[0]["state"] == "error"
+
+
+# OpenAI-compatible chat translation (/v1/chat/completions), direct pairs, context & glossary
+
+
+def test_direct_non_english_pairs_allowed_for_openai_chat():
+    t = LanguageTracker("fr", allow_non_english_pairs=True)
+    assert t.source_language(seg("1", "de")) == ("de", "")
+    assert t.source_language(seg("2", "eu")) == ("eu", "")
+    # Same language as target is still skipped.
+    assert t.source_language(seg("3", "fr")) == (None, "already in the target language")
+
+
+def test_build_chat_prompt_and_strip_think_tags():
+    from rabblefish.translation import _clean_chat_output, build_chat_prompt
+
+    prompt = build_chat_prompt(
+        "Bonjour PipeWire",
+        "fr",
+        "en",
+        context=("Premier segment", "Deuxième segment"),
+        glossary=("PipeWire", "Sortformer"),
+    )
+    assert "French (fr)" in prompt and "English (en)" in prompt
+    assert "PipeWire, Sortformer" in prompt
+    assert "- Premier segment" in prompt and "- Deuxième segment" in prompt
+    assert "Bonjour PipeWire" in prompt
+    assert _clean_chat_output("<think>reasoning\nhere</think>\n  Hello PipeWire  ") == (
+        "Hello PipeWire"
+    )
+    assert _clean_chat_output("Plain reply") == "Plain reply"
+
+
+def _make_fake_openai_server(models_data: list[dict], *, reply_prefix: str = "[chat] "):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests_seen: list[dict] = []
+    auth_seen: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                self._json(200, {"data": models_data})
+            else:
+                self._json(404, {"error": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            requests_seen.append(body)
+            auth_seen.append(self.headers.get("Authorization"))
+            if self.path == "/v1/chat/completions":
+                user_msg = body["messages"][0]["content"]
+                target_line = user_msg.rsplit("\n\n", 1)[-1]
+                self._json(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": f"<think>plan</think>\n{reply_prefix}{target_line}",
+                                }
+                            }
+                        ]
+                    },
+                )
+            else:
+                self._json(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    return srv, url, requests_seen, auth_seen
+
+
+def test_openai_endpoint_auto_detect_context_glossary_and_direct_pair():
+    import asyncio
+
+    from rabblefish.translation import TranslationEndpoint, TranslationError, Translator
+
+    srv, url, seen, auth_seen = _make_fake_openai_server(
+        [{"id": "hy-mt3-1.8b.q8_0.gguf", "object": "model"}]
+    )
+    try:
+        ep = TranslationEndpoint(url, api="auto", api_key="secret-key")
+        ep._check()
+        assert ep.resolved_api == "openai"
+        assert ep.supports_direct_pairs is True
+        out = ep._translate(
+            "Hallo Welt",
+            "de",
+            "fr",
+            context=("Vorheriger Satz",),
+            glossary=("PipeWire",),
+        )
+        assert out == "[chat] Hallo Welt"
+        assert seen[0]["model"] == "hy-mt3-1.8b.q8_0.gguf"
+        assert "German (de)" in seen[0]["messages"][0]["content"]
+        assert "French (fr)" in seen[0]["messages"][0]["content"]
+        assert "Vorheriger Satz" in seen[0]["messages"][0]["content"]
+        assert "PipeWire" in seen[0]["messages"][0]["content"]
+        assert auth_seen[0] == "Bearer secret-key"
+
+        # Explicit api="nemo" rejects a chat-only server.
+        with pytest.raises(TranslationError, match="no translation model"):
+            TranslationEndpoint(url, api="nemo")._check()
+
+        # Translator uses auto-detected OpenAI direct pairs and rolling context window.
+        seen.clear()
+        events: list[dict] = []
+
+        async def run():
+            tr = Translator(
+                TranslationEndpoint(url, api="auto"),
+                "fr",
+                events.append,
+                context_segments=2,
+                glossary=("Sortformer",),
+            )
+            tr.start()
+            tr.submit(
+                {"id": "s/1", "speaker_id": "s#1", "source_key": "s", "lang": "de", "text": "Eins"}
+            )
+            tr.submit(
+                {"id": "s/2", "speaker_id": "s#1", "source_key": "s", "lang": "de", "text": "Zwei"}
+            )
+            tr.submit(
+                {"id": "s/3", "speaker_id": "s#1", "source_key": "s", "lang": "de", "text": "Drei"}
+            )
+            await tr.stop(5.0)
+
+        asyncio.run(run())
+        translations = [e for e in events if e["type"] == "translation"]
+        assert [t["text"] for t in translations] == [
+            "[chat] Eins",
+            "[chat] Zwei",
+            "[chat] Drei",
+        ]
+        # Third call sees context ["Eins", "Zwei"] (window=2) and glossary "Sortformer".
+        third_prompt = seen[2]["messages"][0]["content"]
+        assert "- Eins" in third_prompt and "- Zwei" in third_prompt
+        assert "Sortformer" in third_prompt
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_openai_endpoint_does_not_misclassify_speech_only_nemo_server():
+    from rabblefish.translation import TranslationEndpoint, TranslationError
+
+    srv, url, _, _ = _make_fake_openai_server(
+        [
+            {"id": "nemotron-asr", "capability": "transcription"},
+            {"id": "sortformer", "capability": "diarization"},
+        ]
+    )
+    try:
+        with pytest.raises(TranslationError, match="no translation model"):
+            TranslationEndpoint(url, api="auto")._check()
+        with pytest.raises(TranslationError, match="no chat translation model"):
+            TranslationEndpoint(url, api="openai")._check()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_session_with_openai_chat_translation_endpoint(fake_nemo, tmp_path):
+    from rabblefish.settings import load_settings
+
+    nemo = fake_nemo()
+    srv, chat_url, seen, _ = _make_fake_openai_server([{"id": "translategemma-4b"}])
+    try:
+        settings = load_settings(
+            {
+                "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+                "XDG_DATA_HOME": str(tmp_path / "data"),
+                "RABBLEFISH_ASR_ENDPOINT_URL": nemo.url,
+                "RABBLEFISH_TRANSLATION_ENDPOINT_URL": chat_url,
+                "RABBLEFISH_TRANSLATION_API": "auto",
+                "RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS": "2",
+                "RABBLEFISH_TRANSLATION_GLOSSARY": "PipeWire",
+            }
+        )
+        app = create_app(
+            watch=fake_watcher([MIC, SPEAKER]),
+            settings=settings,
+            capture_factory=FakeCapture,
+            detect_language=detect,
+        )
+        with TestClient(app) as c, c.websocket_connect("/ws") as ws:
+            assert start(c)["target_lang"] == "en"
+            events = receive_until(ws, lambda ev: count(ev, "translation") >= 2)
+            assert c.post("/api/session/stop").status_code == 200
+        translations = [e for e in events if e["type"] == "translation"]
+        assert all(t["text"].startswith("[chat] ") for t in translations)
+        assert any("PipeWire" in req["messages"][0]["content"] for req in seen)
+    finally:
+        srv.shutdown()
+        srv.server_close()

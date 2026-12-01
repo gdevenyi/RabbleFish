@@ -20,12 +20,19 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from rabblefish.translation import DEFAULT_TARGET_LANGUAGE, TARGET_LANGUAGES, normalize_target
+from rabblefish.translation import (
+    DEFAULT_CONTEXT_SEGMENTS,
+    DEFAULT_TARGET_LANGUAGE,
+    TARGET_LANGUAGES,
+    TRANSLATION_APIS,
+    normalize_target,
+)
 
 APP_DIR = "rabblefish"
 CONFIG_NAME = "config.toml"
 
 DEFAULT_ASR_ENDPOINT_URL = "ws://127.0.0.1:8080"
+DEFAULT_TRANSLATION_API = "auto"
 DEFAULT_DETECT_LANGUAGES = ("en", "fr")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -61,6 +68,10 @@ class Settings:
     asr_endpoint_url: str = DEFAULT_ASR_ENDPOINT_URL
     # None: the http:// form of asr_endpoint_url. See `translation_url`.
     translation_endpoint_url: str | None = None
+    translation_api: str = DEFAULT_TRANSLATION_API
+    translation_model: str | None = None
+    translation_context_segments: int = DEFAULT_CONTEXT_SEGMENTS
+    translation_glossary: tuple[str, ...] = ()
     detect_languages: tuple[str, ...] = DEFAULT_DETECT_LANGUAGES
     default_target_language: str = DEFAULT_TARGET_LANGUAGE
     data_dir: Path = field(default_factory=default_data_dir)
@@ -105,6 +116,13 @@ KEYS = tuple(f.name for f in fields(Settings) if f.name != "sources")
 ENV: dict[str, tuple[str, Callable[[str], Any]]] = {
     "asr_endpoint_url": ("RABBLEFISH_ASR_ENDPOINT_URL", str),
     "translation_endpoint_url": ("RABBLEFISH_TRANSLATION_ENDPOINT_URL", str),
+    "translation_api": ("RABBLEFISH_TRANSLATION_API", str),
+    "translation_model": ("RABBLEFISH_TRANSLATION_MODEL", str),
+    "translation_context_segments": ("RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS", int),
+    "translation_glossary": (
+        "RABBLEFISH_TRANSLATION_GLOSSARY",
+        lambda s: [t.strip() for t in s.split(",")],
+    ),
     "detect_languages": ("RABBLEFISH_LANGUAGES", lambda s: [c.strip() for c in s.split(",")]),
     "default_target_language": ("RABBLEFISH_DEFAULT_TARGET_LANGUAGE", str),
     "data_dir": ("RABBLEFISH_DATA_DIR", str),
@@ -160,6 +178,22 @@ def _check(key: str, value: Any, where: str) -> Any:
             ):
                 raise bad("must start with http:// or https:// and include a host")
         return value.rstrip("/") if key != "host" else value
+    if key == "translation_api":
+        if not isinstance(value, str) or value.strip().lower() not in TRANSLATION_APIS:
+            raise bad(f"must be one of {', '.join(TRANSLATION_APIS)}")
+        return value.strip().lower()
+    if key == "translation_model":
+        if not isinstance(value, str) or not value.strip():
+            raise bad("must be a non-empty string")
+        return value.strip()
+    if key == "translation_context_segments":
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
+            raise bad("must be a whole number from 0 to 10")
+        return value
+    if key == "translation_glossary":
+        if not isinstance(value, list | tuple) or not all(isinstance(t, str) for t in value):
+            raise bad('must be a list of terms, for example ["RabbleFish", "PipeWire"]')
+        return tuple(dict.fromkeys(t.strip() for t in value if t.strip()))
     if key == "detect_languages":
         if not isinstance(value, list | tuple) or not all(isinstance(c, str) for c in value):
             raise bad('must be a list of language codes, for example ["en", "fr"]')
