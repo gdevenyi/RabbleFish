@@ -24,11 +24,14 @@ second run does not use the network.
    its SHA-256 and extract it. `bin/nemo-speech` is a link to the binary.
 2. Download the ASR and diarization GGUF files from Hugging Face. The script
    checks the size and the SHA-256 that Hugging Face gives for each file.
+   With `--convert-asr`, it instead converts `nvidia/nemotron-3.5-asr-streaming-0.6b`
+   locally with `convert_model.py` from NeMo-Speech.cpp v0.3.0 (keeping 48 pointwise
+   convolution tensors in F16 to fix dropped speech in the 2026-09-10 prebuilt GGUF).
 3. Convert `nvidia/Riva-Translate-4B-Instruct-v2` to a Q8_0 GGUF with
    `convert_model.py` from the NeMo-Speech.cpp v0.3.0 source, in a temporary
-   `uv` venv with CPU PyTorch. After the conversion, the script deletes the
-   source, the venv and the downloaded checkpoint, and keeps only the GGUF.
-   `--no-translation` skips this step.
+   `uv` venv with CPU PyTorch (shared with `--convert-asr` when both run). After
+   the conversions, the script deletes the source, the venv and the downloaded
+   checkpoints, and keeps only the GGUFs. `--no-translation` skips this step.
 4. Write `endpoint.env` and print the `nemo-speech serve` command.
 
 ### Options
@@ -37,7 +40,8 @@ second run does not use the network.
 | --- | --- | --- |
 | `--backend vulkan\|cuda\|cpu` | none (required) | Release archive and `--device`. Without it, the script shows a suggestion for this machine and stops. |
 | `--prefix DIR` | `${XDG_DATA_HOME:-~/.local/share}/rabblefish/endpoint` | Install directory. It must not contain spaces. |
-| `--no-translation` | off | Do not convert the translation model. |
+| `--convert-asr` | off | Convert `nvidia/nemotron-3.5-asr-streaming-0.6b` locally with v0.3.0 `convert_model.py` (F16 pointwise-conv fix) into `nemotron-3.5-asr-streaming-0.6b.v0.3.0.q8_0.gguf` instead of downloading the older HF GGUF. |
+| `--no-translation` | off | Do not convert the translation model (useful when pairing ASR with a separate `llama-server` translation endpoint). |
 | `--host ADDR` | `127.0.0.1` | Bind address in the env file and the printed command. |
 | `--port N` | `8080` | Port in the env file and the printed command. |
 | `--threads N` | `4` | Endpoint worker count. |
@@ -68,10 +72,12 @@ Build NeMo-Speech.cpp from source there.
 | Extracted files of the archive | 25 MB (cpu), 57 MB (vulkan), 1.02 GB (cuda) |
 | ASR and diarization models | about 0.85 GB |
 | Translation model (Q8_0 GGUF) | about 4.4 GB |
-| During the conversion only | about 9 GB checkpoint download and a CPU PyTorch venv (about 2 GB) |
+| During `--convert-asr` only | about 2.5 GB checkpoint download and a CPU PyTorch venv (about 2 GB; shared with Riva-Translate) |
+| During Riva-Translate conversion only | about 9 GB checkpoint download and the same CPU PyTorch venv (about 2 GB) |
 
-The script stops before the conversion when less than 17 GiB is free under the
-prefix. It keeps all temporary files under `<prefix>/work` (never in `/tmp`,
+The script stops before conversion when free space under the prefix is below
+6 GiB (for `--convert-asr` alone) or 17 GiB (for Riva-Translate). It keeps all
+temporary files under `<prefix>/work` (never in `/tmp`,
 which is a RAM disk on many systems). When a conversion fails, the work files
 stay there, and the next run continues the download. Delete
 `<prefix>/work` to start again.
@@ -153,6 +159,38 @@ The default is `ws://127.0.0.1:8080`, so a local endpoint on port 8080 needs
 no setting. `rabblefish config` shows the effective value. The "Endpoint" chip of the
 UI shows whether the endpoint is ready and which capabilities (transcription,
 diarization, translation) it has.
+
+### Separate OpenAI-compatible translation endpoint (`llama-server`)
+
+Instead of running Riva-Translate inside `nemo-speech`, you can run a lighter
+or stronger translation model (such as **Hy-MT3 1.8B**, **TranslateGemma 4B**,
+or **Tower+**) behind `llama-server` (`llama.cpp`) or `vLLM` over
+`/v1/chat/completions`. This unlocks **direct non-English language pairs** (for
+example `de -> fr`), **rolling multi-segment context**, and **domain glossary**
+preservation. See `docs/inference-landscape.md` for model comparisons.
+
+```sh
+# 1. Run ASR + diarization without Riva-Translate
+scripts/setup-endpoint.sh --backend vulkan --convert-asr --no-translation
+
+# 2. Run llama-server on port 8081
+llama-server --model ~/models/hy-mt3-1.8b-q8_0.gguf \
+  --host 127.0.0.1 --port 8081 --ctx-size 4096 --jinja -ngl 99
+```
+
+Then configure `~/.config/rabblefish/config.toml`:
+
+```toml
+asr_endpoint_url = "ws://127.0.0.1:8080"
+translation_endpoint_url = "http://127.0.0.1:8081"
+translation_api = "auto"            # "auto", "nemo", or "openai"
+translation_context_segments = 3    # prior segments passed for context (0-10)
+translation_glossary = ["PipeWire", "Sortformer", "RabbleFish"]
+```
+
+With `translation_api = "auto"`, RabbleFish queries `GET /v1/models` on
+`translation_endpoint_url` and selects `/v1/chat/completions` automatically.
+Set `translation_model = "..."` only when the endpoint serves multiple models.
 
 ## Remote endpoint
 
@@ -249,8 +287,11 @@ For a remote endpoint, install `rabblefish-endpoint.service` on the GPU machine 
   the pointwise convolution weights stay in F16, and upstream says that this
   prevents some lost speech. The runtime cannot repair an older file. The ASR
   file on Hugging Face (2026-09-10) is older than this change, and its 48
-  pointwise convolution tensors are Q8_0. It works with v0.3.0, but it does not
-  have this fix. The script uses this published file.
+  pointwise convolution tensors are Q8_0. Pass `--convert-asr` to convert
+  `nvidia/nemotron-3.5-asr-streaming-0.6b` locally with v0.3.0's
+  `convert_model.py` into `nemotron-3.5-asr-streaming-0.6b.v0.3.0.q8_0.gguf`
+  and point `endpoint.env` (and `rabblefish reprocess`) at the fixed file.
+  Without `--convert-asr`, the script downloads the published Hugging Face file.
 - The installed `rabblefish-endpoint.service` holds the server flags. When you
   run the script again, it updates that file from the template, keeps the old
   file as `rabblefish-endpoint.service.bak`, and runs

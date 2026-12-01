@@ -20,7 +20,7 @@ The built UI: `RABBLEFISH_STATIC_DIR` if it is set, else `rabblefish/static` in 
 | `rabblefish serve [--host H] [--port P]` | Start the UI and the API. It prints the URL, and a warning when the host is not a loopback address (there is no login). |
 | `rabblefish sessions list` | The saved Sessions: ID, date, length, state, Speakers. `started` is a log with no stop line: the Session runs now, or the app ended without a stop (the next `rabblefish serve` marks it `interrupted`). |
 | `rabblefish export SESSION_ID --format md\|json [-o FILE]` | The export of a saved Session (`rabblefish.export`), to stdout or to FILE. |
-| `rabblefish reprocess SESSION_ID [--diarizer sortformer\|pyannote] [--asr-model M] [--nemo-speech PATH] [--overwrite] [-o FILE] [--min-speakers N] [--max-speakers N]` | Re-transcribe the saved audio of one Session, offline, with speaker labels (`rabblefish.reprocess`): writes `<session dir>/reprocessed.jsonl`, never touching `events.jsonl`. The transcription runs the endpoint's `nemo-speech` binary on the machine with the Session directory. `sortformer` (default) is capped at 8 speakers per audio file; `pyannote` has no cap and needs the optional extra (`uv tool install './backend[pyannote]'`, a gated Hugging Face model, `--min-speakers`/`--max-speakers` optional). |
+| `rabblefish reprocess SESSION_ID [--endpoint URL] [--diarizer sortformer\|sherpa-onnx\|pyannote] [--asr-model M] [--nemo-speech PATH] [--prompt TEXT] [--force-diarize] [--overwrite] [-o FILE]` | Re-transcribe the saved audio of one Session, offline, with speaker labels (`rabblefish.reprocess`): writes `<session dir>/reprocessed.jsonl`, never touching `events.jsonl`. Runs either the local `nemo-speech` binary or a remote OpenAI-compatible HTTP `--endpoint URL` (`POST /v1/audio/transcriptions`). Diarizers: `sortformer` (default, <=8 speakers/file locally, or server-side with `--endpoint`), `sherpa-onnx` (PyTorch-free ONNX Runtime, no cap, extra `sherpa`), `pyannote` (PyTorch, no cap, extra `pyannote`). See `docs/reprocess.md`. |
 | `rabblefish config` | The effective settings, and where each value comes from. |
 | `rabblefish --version`, `rabblefish --help` | |
 
@@ -84,6 +84,10 @@ At the start of each connection, the backend checks `GET /ready` and `GET /v1/mo
 | --- | --- | --- | --- |
 | `asr_endpoint_url` | `RABBLEFISH_ASR_ENDPOINT_URL` | `"ws://127.0.0.1:8080"` | Base URL of the NeMo-Speech.cpp endpoint (`ws://` or `wss://`) |
 | `translation_endpoint_url` | `RABBLEFISH_TRANSLATION_ENDPOINT_URL` | the `http://` form of `asr_endpoint_url` | Base URL of the translation endpoint (`http://` or `https://`) |
+| `translation_api` | `RABBLEFISH_TRANSLATION_API` | `"auto"` | Translation protocol: `"auto"` (detect from `/v1/models`), `"nemo"` (`/v1/translations`), or `"openai"` (`/v1/chat/completions`, e.g. `llama-server`) |
+| `translation_model` | `RABBLEFISH_TRANSLATION_MODEL` | `null` | Optional model ID for OpenAI chat translation endpoints (defaults to the first non-speech model from `/v1/models`) |
+| `translation_context_segments` | `RABBLEFISH_TRANSLATION_CONTEXT_SEGMENTS` | `3` | OpenAI chat translation only: number of previous segments passed as rolling context (`0`–`10`) |
+| `translation_glossary` | `RABBLEFISH_TRANSLATION_GLOSSARY` (comma-separated) | `[]` | OpenAI chat translation only: domain terms/names to preserve verbatim |
 | `detect_languages` | `RABBLEFISH_LANGUAGES` (comma-separated) | `["en", "fr"]` | ISO 639-1 codes for the language identifier (lingua, CPU only) |
 | `default_target_language` | `RABBLEFISH_DEFAULT_TARGET_LANGUAGE` | `"en"` | The first value of the "Translate to" selector of the UI |
 | `data_dir` | `RABBLEFISH_DATA_DIR` | `$XDG_DATA_HOME/rabblefish` (`~/.local/share/...`) | The directory of the saved Sessions (`sessions/` in it). `~` is expanded. |
@@ -249,13 +253,18 @@ The rules are the same as in the Timeline of the UI:
 
 ## Translation
 
-The backend translates each Segment once, after the Segment is finalized and its language is detected (decided in issue #12). It uses `POST /v1/translations` of NeMo-Speech.cpp with Riva-Translate-4B-Instruct-v2. Each Segment is translated alone, with no context. Partial text is not translated.
+The backend translates each Segment once, after the Segment is finalized and its language is detected (decided in issue #12). Partial text is not translated. Two endpoint protocols are supported (`translation_api`: `"auto"`, `"nemo"`, `"openai"`):
 
-- **Target language:** one for each Session, `en` by default. The UI sends it at start. Riva-Translate has these languages: `en`, and `cs da de el es-ES es-US fi fr hu it lt lv nl no pl pt-PT pt-BR ro ru sk sv zh-CN zh-TW ja hi ko et sl bg uk hr ar vi tr id th`.
+- **NeMo (`/v1/translations`):** Riva-Translate-4B-Instruct-v2 inside NeMo-Speech.cpp. Translates each Segment alone, with English on one side of every pair (`en` <-> `cs da de el es-ES es-US fi fr hu it lt lv nl no pl pt-PT pt-BR ro ru sk sv zh-CN zh-TW ja hi ko et sl bg uk hr ar vi tr id th`).
+- **OpenAI chat (`/v1/chat/completions`):** Any OpenAI-compatible LLM server such as `llama-server` (`Hy-MT3 1.8B`, `TranslateGemma 4B`, `Tower+`, `Qwen`) or `vLLM`. Supports **direct non-English pairs** (such as `de` -> `fr`), **rolling recent-segment context** (`translation_context_segments`), and **domain glossary terms** (`translation_glossary`). `<think>...</think>` blocks are stripped automatically. See `docs/endpoint.md` and `docs/inference-landscape.md`.
+
+In `"auto"` mode (default), the backend inspects `GET /v1/models` on `translation_endpoint_url`: if a model has `capability: "translation"` it uses NeMo `/v1/translations`; otherwise if a non-speech chat model is present (e.g. `llama-server`) it uses OpenAI `/v1/chat/completions`.
+
+- **Target language:** one for each Session, `en` by default. The UI sends it at start.
 - **Source language:** the language of the Segment. If the Segment has no language (for example, it has fewer than 3 words), the backend uses the last language of the same Speaker, then the last language of the same Source. If there is no language, the Segment is not translated.
-- **Skips:** the backend does not translate a Segment in the Target language. Each Riva-Translate pair has English on one side, so the backend does not translate a pair with no English side (for example `de` to `fr`).
+- **Skips:** the backend does not translate a Segment in the Target language. With NeMo (`/v1/translations`), pairs without English on either side (for example `de` to `fr`) are skipped; with OpenAI chat endpoints they are translated directly.
 - **No wait:** one background task sends one request at a time. The transcription does not wait for it. At stop, the backend waits up to 10 s for the queued Segments.
-- **Events:** `translation` {segment_id, text, target_lang}, and `translation_status` {state: `ready` | `error`, target_lang, message}. At the start of a Session, the backend checks `GET /v1/models` for a `translation` model and sends `translation_status`. After an error, it sends `translation_status` `error` and continues the Session. It checks the endpoint again at the next Segment. It sends `translation_status` only when the state or the message changes.
+- **Events:** `translation` {segment_id, text, target_lang}, and `translation_status` {state: `ready` | `error`, target_lang, message}. At the start of a Session, the backend checks `GET /v1/models` for a translation or chat model and sends `translation_status`. After an error, it sends `translation_status` `error` and continues the Session. It checks the endpoint again at the next Segment. It sends `translation_status` only when the state or the message changes.
 
 ### Make the Riva-Translate model
 
